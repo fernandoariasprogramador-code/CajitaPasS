@@ -988,7 +988,14 @@ class EmbeddedControlPlaneServer(
         if (cpuCoresLimit > 0) {
             env["DOTNET_PROCESSOR_COUNT"] = cpuCoresLimit.toString()
         }
-        env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] ?: "1"
+        val icuDataDir = File(dotnetRootPath, "icu_data")
+        val hasIcuData = icuDataDir.isDirectory && (icuDataDir.listFiles()?.any { it.name.endsWith(".dat") } == true)
+        if (hasIcuData) {
+            env["ICU_DATA"] = icuDataDir.absolutePath
+            env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] ?: "0"
+        } else {
+            env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] ?: "1"
+        }
         env["ASPNETCORE_URLS"] = "http://127.0.0.1:$internalPort"
         env["URLS"] = "http://127.0.0.1:$internalPort"
         env["PORT"] = internalPort.toString()

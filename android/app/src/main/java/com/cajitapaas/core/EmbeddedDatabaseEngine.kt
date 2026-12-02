@@ -47,7 +47,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         private const val BUNDLE_ASSET_NAME = "mariadb_alpine_bundle.zip"
         private const val BUNDLE_VERSION_MARKER = ".alpine_mariadb_v6_ready"
         private const val DOTNET_BUNDLE_ASSET_NAME = "dotnet_alpine_bundle.zip"
-        private const val DOTNET_VERSION_MARKER = ".alpine_dotnet10_v2_ready"
+        private const val DOTNET_VERSION_MARKER = ".alpine_dotnet10_v3_icu_ready"
     }
 
     private val prefs by lazy {
@@ -212,8 +212,10 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         val marker = File(dotnetRootDir, DOTNET_VERSION_MARKER)
         val sharedDir = File(dotnetRootDir, "shared/Microsoft.AspNetCore.App")
         val mapFile = File(dotnetRootDir, "dotnet_so_map.txt")
+        val icuDataDir = File(dotnetRootDir, "icu_data")
+        val hasIcuDat = icuDataDir.isDirectory && (icuDataDir.listFiles()?.any { it.name.endsWith(".dat") } == true)
 
-        if (!marker.exists() || !sharedDir.exists() || !mapFile.exists()) {
+        if (!marker.exists() || !sharedDir.exists() || !mapFile.exists() || !hasIcuDat) {
             Log.i(TAG, "Extrayendo entorno .NET 8 + ASP.NET Core 8 ARM64...")
             if (dotnetRootDir.exists()) dotnetRootDir.deleteRecursively()
             dotnetRootDir.mkdirs()

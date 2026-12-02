@@ -128,6 +128,13 @@ done
 
 cp -f "$STAGE_DIR/dotnet_so_map.txt" "$STAGE_DIR/dotnet_files/dotnet_so_map.txt"
 
+# 3.5 Copiar archivos de datos ICU (*.dat) de icu-data-full para habilitar culturas reales (ej. es-AR)
+mkdir -p "$STAGE_DIR/dotnet_files/icu_data"
+if [ -d "$ARM64_ROOT/usr/share/icu" ]; then
+  find "$ARM64_ROOT/usr/share/icu" \( -type f -o -type l \) -name "*.dat" -exec cp -L {} "$STAGE_DIR/dotnet_files/icu_data/" \;
+fi
+ls -lh "$STAGE_DIR/dotnet_files/icu_data/" || true
+
 # 4. Empaquetar los ensamblados gestionados y mapas en assets/dotnet_alpine_bundle.zip
 cd "$STAGE_DIR/dotnet_files"
 rm -f "$ASSETS_DIR/dotnet_alpine_bundle.zip"
