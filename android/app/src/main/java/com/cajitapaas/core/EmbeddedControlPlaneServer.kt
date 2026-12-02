@@ -254,7 +254,10 @@ class EmbeddedControlPlaneServer(
             restoreRunningAppServers()
         }
 
-        // 4. Iniciar recolector asíncrono por lotes para analítica nativa en MariaDB
+        // 4. Inicializar MariaDB en segundo plano desde el arranque (evita espera lazy al abrir pestañas)
+        executor.execute { runCatching { dbEngine.isDaemonHealthy() } }
+
+        // 5. Iniciar recolector asíncrono por lotes para analítica nativa en MariaDB
         startAnalyticsWorker()
     }
 
@@ -3910,6 +3913,19 @@ class EmbeddedControlPlaneServer(
             return replyJson(200, JSONObject().put("databases", dbEngine.listDatabasesJson()).toString())
         }
 
+        if (path == "/api/v1/db/restart" && method == "POST") {
+            val res = dbEngine.restartDaemon()
+            val healthy = res.optBoolean("healthy", false)
+            return replyJson(
+                if (healthy) 200 else 500,
+                res.put(
+                    "message",
+                    if (healthy) "Motor MariaDB Alpine reiniciado correctamente."
+                    else "MariaDB no pudo iniciar: ${res.optString("lastLog", "revisar logs")}"
+                ).toString()
+            )
+        }
+
         if (path == "/api/v1/db/databases" && method == "POST") {
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             val dbName = json.optString("dbName", "").trim()
@@ -6134,6 +6150,7 @@ class EmbeddedControlPlaneServer(
             .put("threads", mdbTelemetry.threads)
             .put("diskUsedMb", mdbDiskMb)
             .put("activeConnections", dbEngine.getActiveConnectionsCount())
+            .put("lastLog", dbEngine.lastDaemonLog)
 
         return JSONObject()
             .put("host", hostObj)

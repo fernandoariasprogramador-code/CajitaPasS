@@ -1467,10 +1467,16 @@
 
           <!-- Tarjeta Motor MariaDB -->
           <div class="card" style="border-color: rgba(255, 179, 0, 0.45);">
-            <h3 class="card-title">🗄️ Motor MariaDB InnoDB</h3>
-            <div id="resMariaDbMeta" style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.6; margin-top: 0.35rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+              <h3 class="card-title" style="margin-bottom: 0;">🗄️ Motor MariaDB InnoDB</h3>
+              <button id="btnRestartMariaDb" type="button" class="btn btn-secondary btn-small" style="min-height: 34px; padding: 0.25rem 0.65rem; font-size: 0.8rem;">
+                🔄 Reiniciar BD
+              </button>
+            </div>
+            <div id="resMariaDbMeta" style="font-size: 0.85rem; color: var(--text-muted); line-height: 1.6; margin-top: 0.45rem;">
               Cargando consumo del motor SQL...
             </div>
+            <div id="resMariaDbLastLog" class="hidden" style="margin-top: 0.55rem; padding: 0.5rem 0.65rem; border-radius: 8px; background: rgba(255, 82, 82, 0.12); border: 1px solid rgba(255, 82, 82, 0.35); color: #ff9e9e; font-family: monospace; font-size: 0.76rem; word-break: break-word;"></div>
           </div>
         </div>
 

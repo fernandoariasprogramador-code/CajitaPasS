@@ -325,6 +325,11 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ databases }));
   }
 
+  if (url.pathname === '/api/v1/db/restart' && req.method === 'POST') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ healthy: true, pid: 4312, message: 'Motor MariaDB Alpine reiniciado (preview).' }));
+  }
+
   if (url.pathname === '/api/v1/db/databases' && req.method === 'POST') {
     let body = '';
     req.on('data', (chunk) => (body += chunk));

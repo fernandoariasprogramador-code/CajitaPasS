@@ -128,10 +128,11 @@ class EmbeddedDatabaseEngine(private val context: Context) {
                 ensureMariaDbDaemonRunning()
                 // Activar el puente en 3306 y 13306 por defecto para evitar rechazos de conexión en DBeaver
                 setBridgeState(enabled = true, mode = "session", allowedClientIp = null)
-                startDaemonWatchdog()
             }.onFailure { e ->
+                lastDaemonLog = "Error inicializando MariaDB: ${e.message ?: e.javaClass.simpleName}"
                 Log.e(TAG, "Error inicializando motor MariaDB Alpine", e)
             }
+            startDaemonWatchdog()
         }
     }
 
@@ -409,11 +410,15 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         libSymlinkDir.mkdirs()
 
         val mapFile = File(mariadbRootDir, "libs_map.txt")
-        val lines = when {
-            mapFile.exists() -> runCatching { mapFile.readLines() }.getOrDefault(emptyList())
-            else -> runCatching {
-                context.assets.open("mariadb_libs_map.txt").bufferedReader().use { it.readLines() }
-            }.getOrDefault(emptyList())
+        val assetLines = runCatching {
+            context.assets.open("mariadb_libs_map.txt").bufferedReader().use { it.readLines() }
+        }.getOrDefault(emptyList())
+        val lines = if (assetLines.isNotEmpty()) {
+            assetLines
+        } else if (mapFile.exists()) {
+            runCatching { mapFile.readLines() }.getOrDefault(emptyList())
+        } else {
+            emptyList()
         }
 
         for (line in lines) {
@@ -424,8 +429,12 @@ class EmbeddedDatabaseEngine(private val context: Context) {
             val targetFile = File(nativeLibDir, apkSoName)
             val linkFile = File(libSymlinkDir, soname)
             runCatching {
-                if (linkFile.exists()) linkFile.delete()
+                // deleteIfExists elimina también symlinks rotos tras una actualización OTA/reinstalación de APK
+                // (cuando File.exists() devuelve false porque cambió nativeLibraryDir).
+                java.nio.file.Files.deleteIfExists(linkFile.toPath())
                 Os.symlink(targetFile.absolutePath, linkFile.absolutePath)
+            }.onFailure { err ->
+                Log.w(TAG, "No se pudo enlazar $soname -> ${targetFile.absolutePath}: ${err.message}")
             }
         }
     }
@@ -1097,10 +1106,40 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         activeConnections.set(0)
     }
 
+    @Synchronized
+    fun restartDaemon(): JSONObject {
+        runCatching {
+            mariadbProcess?.let { proc ->
+                proc.destroy()
+                if (!proc.waitFor(2, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                }
+            }
+        }
+        mariadbProcess = null
+        analyticsSchemaReady = false
+        val ok = ensureMariaDbDaemonRunning()
+        if (ok) {
+            setBridgeState(enabled = true, mode = bridgeMode, allowedClientIp = allowedIp)
+        }
+        startDaemonWatchdog()
+        return JSONObject()
+            .put("healthy", ok && isDaemonHealthy())
+            .put("pid", getMariaDbProcessPid())
+            .put("lastLog", lastDaemonLog)
+    }
+
     fun shutdownEngine() {
         watchdogStarted.set(false)
         stopBridge()
-        runCatching { mariadbProcess?.destroy() }
+        runCatching {
+            mariadbProcess?.let { proc ->
+                proc.destroy()
+                if (!proc.waitFor(2, TimeUnit.SECONDS)) {
+                    proc.destroyForcibly()
+                }
+            }
+        }
         mariadbProcess = null
     }
 

@@ -2092,6 +2092,8 @@ const resHostDiskFree = document.getElementById('resHostDiskFree');
 const resHostDiskBar = document.getElementById('resHostDiskBar');
 const resHostCpuMeta = document.getElementById('resHostCpuMeta');
 const resMariaDbMeta = document.getElementById('resMariaDbMeta');
+const resMariaDbLastLog = document.getElementById('resMariaDbLastLog');
+const btnRestartMariaDb = document.getElementById('btnRestartMariaDb');
 const resourcesAppsContainer = document.getElementById('resourcesAppsContainer');
 
 const modalAppResources = document.getElementById('modalAppResources');
@@ -2257,6 +2259,16 @@ function renderResourcesTab(snapshot) {
       `Hilos: <strong>${mariadb.threads ?? 0}</strong> · ` +
       `Disco BD: <strong>${formatResStorageMb(mariadb.diskUsedMb ?? 0)}</strong> · ` +
       `Conexiones activas: <strong>${mariadb.activeConnections ?? 0}</strong>`;
+  }
+
+  if (resMariaDbLastLog) {
+    const lastLog = String(mariadb.lastLog || '').trim();
+    if (!mariadb.healthy && lastLog) {
+      resMariaDbLastLog.textContent = `Último log del motor: ${lastLog}`;
+      resMariaDbLastLog.classList.remove('hidden');
+    } else {
+      resMariaDbLastLog.classList.add('hidden');
+    }
   }
 
   if (!resourcesAppsContainer) return;
@@ -2549,6 +2561,32 @@ if (btnRefreshResources) {
     } finally {
       btnRefreshResources.disabled = false;
       btnRefreshResources.textContent = prevText;
+    }
+  });
+}
+
+if (btnRestartMariaDb) {
+  btnRestartMariaDb.addEventListener('click', async () => {
+    btnRestartMariaDb.disabled = true;
+    const origText = btnRestartMariaDb.textContent;
+    btnRestartMariaDb.textContent = '⏳ Reiniciando...';
+    try {
+      const res = await fetch('./api/v1/db/restart', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json().catch(() => ({}));
+      await fetchResourcesSnapshot(false);
+      loadDatabases();
+      if (!res.ok) {
+        alert(data.message || data.error || 'No se pudo reiniciar MariaDB.');
+      }
+    } catch (_e) {
+      alert('Error de conexión intentando reiniciar MariaDB.');
+    } finally {
+      btnRestartMariaDb.disabled = false;
+      btnRestartMariaDb.textContent = origText;
     }
   });
 }
