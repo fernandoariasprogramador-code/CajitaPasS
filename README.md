@@ -44,8 +44,9 @@ Eso es **CPS (`CajitaPaaS`)**: una plataforma PaaS (Platform as a Service) nativ
 10. 🔄 **Actualizar sin caídas (Blue/Green) y Multi-Servicio**: despliega por separado un **Frontend**, un **Backend / API** o un **Sistema Completo (Fullstack)** en puertos dedicados (`:3001`, `:3003`, `:3005`, ...) unificados bajo el Gateway HTTP (`:8080`, y `:80` automático en teléfonos con Root).
 11. 🗄️ **Base de Datos MariaDB 10.11 Nativa con InnoDB**: un motor relacional real (no SQLite recortado) con transacciones ACID, múltiples bases dinámicas, **Modo PC (Puente DBeaver/MySQL Workbench)** con control de tiempo e IP en `:3306` / `:13306`, **Exportación e Importación `.SQL`** y **Consultor SQL rápido en el navegador**.
 12. 📊 **Monitor y Gestor de Recursos en Vivo**: consulta cada 2 segundos el consumo real de RAM, CPU, hilos y disco (del celular, de MariaDB y de cada aplicación) y permite **agregar o quitar RAM, limitar núcleos de CPU, prioridad Linux (`nice`), worker threads o pausar/reanudar apps**.
-13. 🔋 **Funciona 24/7 con Pantalla Apagada**: utiliza `ForegroundService`, exención de optimización de batería (Doze), `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY` y pulso _keep-alive_ cada 5 segundos.
-14. 📡 **Supervivencia de Red Wi-Fi (Opcional en Modo Root)**: si el router Wi-Fi se apaga, el celular puede levantar automáticamente una **Zona Wi-Fi (Hotspot)** de emergencia y sondear periódicamente el retorno del router.
+15. 📈 **Analítica Web sin Cookies y Logs de Errores API**: mide visitas reales, visitantes únicos anónimos, clics personalizados (`data-cps-event`) y errores HTTP (`5xx` + `4xx` opcional) / caídas de runtime directamente en MariaDB sin instalar herramientas externas.
+16. 🔋 **Funciona 24/7 con Pantalla Apagada**: utiliza `ForegroundService`, exención de optimización de batería (Doze), `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY` y pulso _keep-alive_ cada 5 segundos.
+17. 📡 **Supervivencia de Red Wi-Fi (Opcional en Modo Root)**: si el router Wi-Fi se apaga, el celular puede levantar automáticamente una **Zona Wi-Fi (Hotspot)** de emergencia y sondear periódicamente el retorno del router.
 
 ---
 
@@ -69,7 +70,7 @@ Tienes **dos opciones** para descargar el instalador en tu teléfono Android ARM
 
 1. Entra a **[GitHub Actions — Build CPS Android APK](https://github.com/fernandoariasprogramador-code/CajitaPasS/actions/workflows/build-apk.yml)**.
 2. Toca la compilación más reciente con check verde ✅.
-4. Baja hasta la sección **Artifacts** y descarga **`CajitaPaaS-CPS-ARM64-Release-APK`** (incluye el `.apk` Release firmado, su `.sha256` y `version.json`).
+3. Baja hasta la sección **Artifacts** y descarga **`CajitaPaaS-CPS-ARM64-Release-APK`** (incluye el `.apk` Release firmado, su `.sha256` y `version.json`).
 
 ### 🔄 Actualizaciones OTA In-App (Sin desinstalar ni perder datos)
 
@@ -84,9 +85,9 @@ Una vez instalada una versión **Release oficial**, las futuras actualizaciones 
 
 1. **Instala la APK** en tu teléfono Android (permite la instalación desde fuentes desconocidas si el sistema lo solicita).
 2. **Abre la app `CPS`**: acepta la exención de optimización de batería y el permiso de notificaciones para que el servidor corra estable en segundo plano; dentro de la app se abrirá el Panel Web integrado (`127.0.0.1:4000`).
-6. **Crea tu contraseña maestra de administrador**: en el primer ingreso (solo desde red local LAN), define la contraseña que protegerá el Panel de Control (almacenada con **PBKDF2WithHmacSHA256** y cifrada con **Android Keystore / EncryptedSharedPreferences**).
-7. **Accede desde tu PC o navegador externo**: entra a `http://<IP_DE_TU_CELULAR>:4000` (el panel te muestra tu IP local; por seguridad el acceso remoto al panel `/_control/` desde el túnel Cloudflare viene **bloqueado por defecto** y requiere opt-in explícito desde la red LAN).
-8. **Despliega y administra**: sube tus proyectos `.zip` eligiendo **Actualizar código (mantener datos y `.env`)** o **Reinstalación limpia**, y gestiona variables de entorno, dependencias, bases de datos, túnel, backups `.ZIP`, OTA y recursos desde las 4 pestañas del panel.
+3. **Crea tu contraseña maestra de administrador**: en el primer ingreso (solo desde red local LAN), define la contraseña que protegerá el Panel de Control (almacenada con **PBKDF2WithHmacSHA256** y cifrada con **Android Keystore / EncryptedSharedPreferences**).
+4. **Accede desde tu PC o navegador externo**: entra a `http://<IP_DE_TU_CELULAR>:4000` (el panel te muestra tu IP local; por seguridad el acceso remoto al panel `/_control/` desde el túnel Cloudflare viene **bloqueado por defecto** y requiere opt-in explícito desde la red LAN).
+6. **Despliega y administra**: sube tus proyectos `.zip` eligiendo **Actualizar código (mantener datos y `.env`)** o **Reinstalación limpia**, y gestiona variables de entorno, dependencias, bases de datos, túnel, backups `.ZIP`, OTA, recursos y analítica/errores API desde las 5 pestañas del panel.
 
 ---
 
@@ -102,11 +103,12 @@ En la pestaña **🚀 1. Subir o Actualizar mis Apps** puedes desplegar tantos s
 
 Cada rol tiene particularidades distintas al compilar, comprimir el `.ZIP`, definir la **Ruta Web Pública** del Gateway y configurar variables de entorno. Consulta la hoja específica según lo que quieras subir:
 
-| Rol en CajitaPaaS       | Guía Paso a Paso                                                 | Qué cubre en detalle                                                                                                                                                                                                                                     |
-| :---------------------- | :--------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 🖥️ **Frontend**         | [`docs/guia-frontend.md`](docs/guia-frontend.md)                 | `dist/` / `build/`, exclusión de `node_modules/`, fallback SPA, proxy `/api/...`, puente automático contra `localhost` (CORS) y despliegue Blue/Green.                                                                                                   |
-| ⚙️ **Backend / API**    | [`docs/guia-backend-api.md`](docs/guia-backend-api.md)           | Empaquetado para **Node.js**, **.NET** (`appsettings.json` / roll-forward) y **Go `linux/arm64`**, puerto directo vs Gateway `:8080` / Cloudflare (múltiples rutas como `/media/*` o `/docs/*`), `PUBLIC_BASE_URL` / `MEDIA_PUBLIC_BASE_URL` y Watchdog. |
-| 🚀 **Sistema Completo** | [`docs/guia-sistema-completo.md`](docs/guia-sistema-completo.md) | Proyectos fullstack en `.NET MVC/Razor/Blazor`, `Node.js + public/` y Go; convivencia de `/` con APIs auxiliares, `ForwardedHeaders` / Antiforgery tras Cloudflare HTTPS, MariaDB y límites de recursos.                                                 |
+| Rol en CajitaPaaS              | Guía Paso a Paso                                                 | Qué cubre en detalle                                                                                                                                                                                                                                     |
+| :----------------------------- | :--------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 🖥️ **Frontend**                | [`docs/guia-frontend.md`](docs/guia-frontend.md)                 | `dist/` / `build/`, exclusión de `node_modules/`, fallback SPA, proxy `/api/...`, puente automático contra `localhost` (CORS) y despliegue Blue/Green.                                                                                                   |
+| ⚙️ **Backend / API**           | [`docs/guia-backend-api.md`](docs/guia-backend-api.md)           | Empaquetado para **Node.js**, **.NET** (`appsettings.json` / roll-forward) y **Go `linux/arm64`**, puerto directo vs Gateway `:8080` / Cloudflare (múltiples rutas como `/media/*` o `/docs/*`), `PUBLIC_BASE_URL` / `MEDIA_PUBLIC_BASE_URL` y Watchdog. |
+| 🚀 **Sistema Completo**        | [`docs/guia-sistema-completo.md`](docs/guia-sistema-completo.md) | Proyectos fullstack en `.NET MVC/Razor/Blazor`, `Node.js + public/` y Go; convivencia de `/` con APIs auxiliares, `ForwardedHeaders` / Antiforgery tras Cloudflare HTTPS, MariaDB y límites de recursos.                                                 |
+| 📈 **Analítica y Errores API** | [`docs/analitica-y-logs-api.md`](docs/analitica-y-logs-api.md)   | Tráfico web sin cookies (`/_cps_m.js`), medición de clics (`data-cps-event`), logs persistentes `5xx`/`4xx`/runtime en MariaDB, retención automática y privacidad.                                                                                       |
 
 > [!NOTE]
 > El formulario **Subir App o Sistema en `.ZIP`** acepta paquetes de hasta **100 MB** y detecta automáticamente subcarpetas raíz únicas (por ejemplo si comprimiste la carpeta en lugar de solo su contenido). Al actualizar una app existente, el modo **🔄 Actualizar código (mantener datos y `.env`)** despliega en un directorio temporal de _staging_, hace _merge_ de tu `.env` sin pisar secretos del usuario, conserva `data/`, `storage/`, `uploads/`, `public/uploads/`, bases SQLite (`*.db`, `*.sqlite*`) y rutas personalizadas (`preservePaths`), y ejecuta **rollback automático** si la nueva versión falla al arrancar. En la **APK Android embebida**, tanto `.ZIP` como repositorios públicos de GitHub (`https://github.com/...git`) se descargan y verifican de forma atómica.
@@ -195,7 +197,7 @@ CajitaPaaS ejecuta directamente binarios **Go compilados de forma estática para
 
 ## 🎛️ Panel de Control Web: Pestañas y Herramientas en Caliente
 
-El panel administrativo está dividido en **4 pestañas principales** y **modales interactivos** sin necesidad de recompilar ni resubir el `.zip` ante cambios de configuración:
+El panel administrativo está dividido en **5 pestañas principales** y **modales interactivos** sin necesidad de recompilar ni resubir el `.zip` ante cambios de configuración:
 
 ### 1️⃣ Pestaña **🚀 1. Subir o Actualizar mis Apps**
 
@@ -210,6 +212,7 @@ Cada aplicación activa en **🟢 Tus Apps Encendidas** cuenta con controles dir
 - **🗄️ Cambiar BD**: cambia en caliente la base de datos de MariaDB a la que se conecta la app y actualiza automáticamente su configuración.
 - **🛣️ Ruta**: abre el editor de **Ruta Web Pública** con selector de presets (`/`, `/api/*`, `/api/*,/media/*,/docs/*`, `/auth/*`, etc.) y opción **✏️ Otro** para cargar rutas personalizadas (o múltiples separadas por coma) sin resubir el `.ZIP`.
 - **📊 Recursos**: abre el modal de consumo y límites individuales de la app (disponible para frontend, backend y fullstack).
+- **📈 Analítica**: abre la pestaña **5. Analítica** filtrada directamente para esa aplicación.
 - **✏️ Actualizar**: precarga nombre, rol, ruta y base de datos en el formulario superior para desplegar una nueva versión Blue/Green (conservando sus límites de CPU/RAM/Disco previos).
 - **🛑 Apagar**: detiene y elimina el proceso de forma limpia.
 - **🧠 Modo Experto (Avanzado)**: interruptor opcional al pie de la pestaña para configurar de golpe la **RAM por defecto y por app (`128 MB–1024 MB`)**, el **Buffer Pool de MariaDB InnoDB (`16–128 MB`)**, el **Watchdog de auto-reinicio estilo PM2 (`3/5/10` intentos con retroceso exponencial)** y ver cuántos paquetes hay en el almacén compartido.
@@ -348,7 +351,18 @@ Tanto desde esta pestaña (actualizada en vivo cada 2 segundos) como desde el bo
 #### 📲 Actualización OTA In-App y Backup Completo (`.ZIP`)
 
 - **📲 Actualización OTA de CajitaPaaS (APK)**: consulta `version.json` en GitHub Releases, descarga la nueva APK verificando obligatoriamente su firma criptográfica **SHA-256** en tiempo constante e instala vía `PackageInstaller` / `FileProvider` sin borrar tus apps, `.env`, MariaDB ni credenciales.
-- **🧳 Exportar / Restaurar Backup Completo (`.ZIP`)**: descarga o restaura en 1 clic un paquete unificado con `projects.json`, todas las carpetas de tus aplicaciones (`apps/`) y los volcados `.sql` de todas tus bases de datos MariaDB (`databases/`).
+- **🧳 Exportar / Restaurar Backup Completo (`.ZIP`)**: descarga o restaura en 1 clic un paquete unificado con `projects.json`, todas las carpetas de tus aplicaciones (`apps/`) y los volcados `.sql` de todas tus bases de datos MariaDB (`databases/`). _(La base interna `_cps_analytics` se excluye por defecto para mantener los respaldos livianos)._
+
+### 5️⃣ Pestaña **📈 5. Analítica (Tráfico, Clics sin Cookies y Logs de Errores API)**
+
+Sistema de telemetría web y diagnóstico integrado nativamente en CajitaPaaS sobre MariaDB (`_cps_analytics`), sin servicios externos ni cookies:
+
+- **Tráfico y visitantes únicos anónimos**: captura visitas en el Gateway `:8080` y navegación SPA mediante el script _first-party_ `/_cps_m.js`, rotando diariamente un _salt_ en memoria para el hash de visitante (`SHA-256`) sin guardar IPs reales.
+- **Medición de clics y formularios**: soporta atributos `data-cps-event` (o `data-umami-event`) y `window.CPS_TRACK(...)`, con toggle manual para activar o pausar por app (activado por defecto en Frontend y Fullstack).
+- **🚨 Logs persistentes de errores de APIs**: registra automáticamente respuestas HTTP **`5xx`**, fallos de conexión/timeout (`502`/`503`) y caídas de runtime/Watchdog, con opción manual para capturar también errores **`4xx`** y límite anti-tormenta.
+- **Control de disco**: escritura en lote cada 10 s, retención configurable (`30`–`365` días para tráfico; máx. `30` días para errores) y limpieza selectiva desde el panel.
+
+👉 Consulta todos los detalles y ejemplos en [`docs/analitica-y-logs-api.md`](docs/analitica-y-logs-api.md).
 
 ---
 
@@ -451,14 +465,14 @@ Para ingenieros y desarrolladores que quieran entender o extender el funcionamie
 - [`android/app/src/main/java/com/cajitapaas/core/SecurePrefsManager.kt`](android/app/src/main/java/com/cajitapaas/core/SecurePrefsManager.kt) y [`SecurityUtils.kt`](android/app/src/main/java/com/cajitapaas/core/SecurityUtils.kt): almacenamiento cifrado `EncryptedSharedPreferences` (Android Keystore), `PBKDF2WithHmacSHA256`, tokens `HMAC-SHA256`, comparación en tiempo constante y validación anti-ZipSlip / inyección.
 - [`android/app/src/main/java/com/cajitapaas/core/AppSelfUpdater.kt`](android/app/src/main/java/com/cajitapaas/core/AppSelfUpdater.kt): verificador y descargador OTA in-app con validación obligatoria SHA-256 e instalación vía `PackageInstaller` / `FileProvider`.
 - [`android/app/src/main/java/com/cajitapaas/core/PaaSRuntimeService.kt`](android/app/src/main/java/com/cajitapaas/core/PaaSRuntimeService.kt): servicio persistente en primer plano con WakeLock/WifiLock, pulso keep-alive, ciclo de `cloudflared`, bundle TLS (`cacerts.pem`) y redirección Root de `:80 -> :8080`.
-- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt): servidor HTTP Kotlin nativo multipuerto (`:4000` Control Plane, `:8080` Gateway con aislamiento de túnel, `:3001+` por app), autenticación Bearer, rate limiting (`429`), despliegue atómico con staging/preservación/rollback, backup completo `.ZIP`, proxy inverso, gestión de procesos Node.js/.NET 10/Go, Watchdog, editor `.env`/`appsettings.json` (JSONC), instalador NPM, export/import `.SQL` y telemetría/control de recursos.
-- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt): ciclo de vida del motor MariaDB 10.11 Alpine ARM64, puente TCP `:3306`/`:13306`, extracción segura de bundles, validación estricta de identificadores SQL y métricas de PID/tamaño de datos.
+- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt): servidor HTTP Kotlin nativo multipuerto (`:4000` Control Plane, `:8080` Gateway con aislamiento de túnel, `:3001+` por app), autenticación Bearer, rate limiting (`429`), despliegue atómico con staging/preservación/rollback, backup completo `.ZIP`, proxy inverso, gestión de procesos Node.js/.NET 10/Go, Watchdog, editor `.env`/`appsettings.json` (JSONC), instalador NPM, export/import `.SQL`, telemetría/control de recursos y colector asíncrono de analítica + errores API (`/_cps_m.js`, `/_cps_c`).
+- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt): ciclo de vida del motor MariaDB 10.11 Alpine ARM64, puente TCP `:3306`/`:13306`, extracción segura de bundles, validación estricta de identificadores SQL, métricas de PID/tamaño de datos y esquema interno `_cps_analytics` (visitas, eventos y errores API).
 - [`android/app/src/main/java/com/cajitapaas/core/NetworkFailoverManager.kt`](android/app/src/main/java/com/cajitapaas/core/NetworkFailoverManager.kt): máquina de estados para Supervivencia Wi-Fi (Failover a Hotspot AP y Failback con sondeo en Modo Ciego para hardware single-radio).
 - [`android/app/src/main/java/com/cajitapaas/core/RootDetector.kt`](android/app/src/main/java/com/cajitapaas/core/RootDetector.kt) y [`RootShellUtils.kt`](android/app/src/main/java/com/cajitapaas/core/RootShellUtils.kt): detección de `su`/cgroups y utilidad segura para ejecutar comandos `su -c` con timeout y lectura concurrente de streams.
 
 ### Panel de Control Web (`control-plane/`)
 
-- [`control-plane/public/index.html`](control-plane/public/index.html) y [`control-plane/public/app.js`](control-plane/public/app.js): interfaz completa (login/setup, 4 pestañas, modo de actualización in-place vs limpia, OTA in-app, backup/restore `.ZIP`, seguridad de sesiones/túnel, consola en vivo, editor `.env`/`appsettings.json`, gestor NPM, DBeaver/SQL, Cloudflare Tunnel, Supervivencia Wi-Fi, Monitor de Recursos y modal por app).
+- [`control-plane/public/index.html`](control-plane/public/index.html) y [`control-plane/public/app.js`](control-plane/public/app.js): interfaz completa (login/setup, 5 pestañas, modo de actualización in-place vs limpia, OTA in-app, backup/restore `.ZIP`, seguridad de sesiones/túnel, consola en vivo, editor `.env`/`appsettings.json`, gestor NPM, DBeaver/SQL, Cloudflare Tunnel, Supervivencia Wi-Fi, Monitor de Recursos, Analítica + Logs de Errores API y modal por app).
 - [`control-plane/server.js`](control-plane/server.js) y [`control-plane/preview-server.js`](control-plane/preview-server.js): servidor Control Plane en Node.js (con `pm2`, `simple-git`, `express`, `mysql2`, preservación de estado Blue/Green, CORS estricto y aislamiento de túnel) y servidor local de vista previa UI en PC.
 
 ### Guías de Despliegue, Seguridad y OTA (`docs/`)
@@ -468,6 +482,7 @@ Para ingenieros y desarrolladores que quieran entender o extender el funcionamie
 - [`docs/guia-frontend.md`](docs/guia-frontend.md): guía dedicada para aplicaciones **Frontend** (build estático/SPA, detección automática de carpetas, CORS y puente `/api`).
 - [`docs/guia-backend-api.md`](docs/guia-backend-api.md): guía dedicada para **Backend / API** en Node.js, .NET 10 y Go `linux/arm64` (incluyendo rutas múltiples por coma en Gateway `:8080` / Cloudflare, `PUBLIC_BASE_URL` y Watchdog).
 - [`docs/guia-sistema-completo.md`](docs/guia-sistema-completo.md): guía dedicada para **Sistema Completo (Fullstack)** (`.NET MVC/Razor/Blazor`, `Node.js + public/`, Go, Cloudflare HTTPS y MariaDB).
+- [`docs/analitica-y-logs-api.md`](docs/analitica-y-logs-api.md): guía dedicada de **Analítica Web sin Cookies y Logs de Errores API** (`/_cps_m.js`, `data-cps-event`, `_cps_analytics` en MariaDB, retención y endpoints).
 
 ### Scripts de Empaquetado Nativo y CI/CD (`scripts/` y `.github/`)
 
