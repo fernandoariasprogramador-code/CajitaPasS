@@ -4101,24 +4101,30 @@ class EmbeddedControlPlaneServer(
                     extractZipFromMultipartFile(uploadedMultipartFile, stagingDir)
                 } catch (sec: SecurityException) {
                     stagingDir.deleteRecursively()
+                    val msg = sec.message ?: "Paquete .ZIP rechazado por validación de seguridad."
                     return 400 to JSONObject()
                         .put("status", "rejected")
                         .put("rolledBack", existing != null)
-                        .put("error", sec.message ?: "Paquete .ZIP rechazado por validación de seguridad.")
+                        .put("error", msg)
+                        .put("logs", "[CPS-Security] ❌ $msg")
                 } catch (e: Exception) {
                     stagingDir.deleteRecursively()
+                    val msg = "Error descomprimiendo paquete .ZIP: ${e.message}"
                     return 400 to JSONObject()
                         .put("status", "error")
                         .put("rolledBack", existing != null)
-                        .put("error", "Error descomprimiendo paquete .ZIP: ${e.message}")
+                        .put("error", msg)
+                        .put("logs", "[CPS-Zip] ❌ $msg\n${e.javaClass.name}: ${e.message}")
                 }
 
                 if (filesExtracted == 0) {
                     stagingDir.deleteRecursively()
+                    val msg = "El archivo .ZIP no contiene archivos válidos o está dañado. La app actual sigue intacta."
                     return 400 to JSONObject()
                         .put("status", "error")
                         .put("rolledBack", existing != null)
-                        .put("error", "El archivo .ZIP no contiene archivos válidos o está dañado. La app actual sigue intacta.")
+                        .put("error", msg)
+                        .put("logs", "[CPS-Zip] ❌ $msg (0 archivos extraídos)")
                 }
             }
 
@@ -4162,13 +4168,24 @@ class EmbeddedControlPlaneServer(
             val stagedIsBackendRuntime = stagedIsNode || stagedIsDotnet || stagedIsGo
 
             if (appRole == "backend" && !stagedIsBackendRuntime && existing != null) {
+                val foundFiles = stagedEffectiveRoot.listFiles()?.take(15)?.joinToString(", ") { it.name } ?: "(vacío)"
+                val extraHint = when {
+                    hasUnpublishedDotnetSource(stagedEffectiveRoot) ->
+                        "Se detectó código fuente .NET (*.csproj/*.sln) sin publicar. Ejecutá 'dotnet publish -c Release -o ./publish' antes de comprimir."
+                    File(stagedEffectiveRoot, "go.mod").exists() ->
+                        "Se detectó código fuente Go sin binario compilado linux/arm64."
+                    else ->
+                        "No se encontró entrypoint válido (server.js/index.js/package.json, *.runtimeconfig.json+*.dll o binario ELF linux/arm64)."
+                }
                 stagingDir.deleteRecursively()
                 val errMsg = "El nuevo paquete para '$appName' no contiene un entrypoint ejecutable válido (Node/Go/.NET). Rollback preventivo: versión anterior intacta."
-                appendAppLog(appName, "[CPS-Rollback] 🛡️ $errMsg")
+                val detailLog = "[CPS-Rollback] 🛡️ $errMsg\n[CPS-Diagnóstico] $extraHint\n[CPS-Archivos en raíz] $foundFiles"
+                appendAppLog(appName, detailLog)
                 return 422 to JSONObject()
                     .put("status", "rollback")
                     .put("rolledBack", true)
                     .put("error", errMsg)
+                    .put("logs", detailLog)
             }
 
             // Detener ordenadamente el servicio anterior sin perder su configuración
@@ -4252,6 +4269,8 @@ class EmbeddedControlPlaneServer(
                 )
             }
 
+            val deployStartMarker = "[CPS-Deploy] 🚀 Iniciando prueba de arranque para '$appName' (:$candidatePort -> interno :${candidatePort + 10000})..."
+            appendAppLog(appName, deployStartMarker)
             startDedicatedAppServer(appName, candidatePort)
 
             // Healthcheck de arranque y Rollback automático si la nueva versión falla al iniciar
@@ -4278,7 +4297,23 @@ class EmbeddedControlPlaneServer(
                 }
 
                 if (!healthy || failedEarly) {
-                    val failureLog = appNodeLogs[appName] ?: "El proceso no abrió el puerto interno :$internalPort dentro del tiempo límite."
+                    val failureLog = run {
+                        val deque = appLogLines[appName]
+                        val allLines = if (deque != null) synchronized(deque) { deque.toList() } else emptyList()
+                        val markerIdx = allLines.indexOfLast { it.contains("Iniciando prueba de arranque para '$appName'") }
+                        val relevant = if (markerIdx >= 0) allLines.drop(markerIdx) else allLines.takeLast(40)
+                        relevant.joinToString("\n").ifBlank {
+                            appNodeLogs[appName] ?: "El proceso no abrió el puerto interno :$internalPort dentro del tiempo límite."
+                        }
+                    }
+                    val shortReason = failureLog.lines().lastOrNull {
+                        it.contains("Error", ignoreCase = true) ||
+                            it.contains("Exception", ignoreCase = true) ||
+                            it.contains("❌") ||
+                            it.contains("Cannot find module", ignoreCase = true) ||
+                            it.contains("código", ignoreCase = true)
+                    } ?: "El proceso no abrió el puerto interno :$internalPort dentro del tiempo límite."
+
                     appendAppLog(appName, "[CPS-Rollback] ❌ La nueva versión falló al iniciar. Ejecutando rollback automático...")
                     stopDedicatedAppServer(appName)
                     appTargetDir.deleteRecursively()
@@ -4297,7 +4332,8 @@ class EmbeddedControlPlaneServer(
                         .put("status", "rollback")
                         .put("rolledBack", true)
                         .put("code", "HEALTHCHECK_ROLLBACK")
-                        .put("error", failureLog)
+                        .put("error", "Fallo al iniciar '$appName': $shortReason")
+                        .put("logs", failureLog)
                         .put("message", "La nueva versión falló al arrancar; se restauró la versión anterior automáticamente.")
                 }
             }

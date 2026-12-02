@@ -1576,7 +1576,8 @@ app.post(
         status: isRollback ? 'rollback' : 'error',
         rolledBack: isRollback,
         code: err.code || 'DEPLOY_ERROR',
-        error: err.message
+        error: err.message,
+        logs: err.logs || err.stderr || err.stack || err.message
       });
     } finally {
       if (zipPath) {

@@ -325,6 +325,9 @@ const resultModalIcon = document.getElementById('resultModalIcon');
 const resultModalTitle = document.getElementById('resultModalTitle');
 const resultModalDesc = document.getElementById('resultModalDesc');
 const resultModalPill = document.getElementById('resultModalPill');
+const resultModalLogWrap = document.getElementById('resultModalLogWrap');
+const resultModalLogPre = document.getElementById('resultModalLogPre');
+const btnCopyResultErrorLog = document.getElementById('btnCopyResultErrorLog');
 const btnCloseModalResult = document.getElementById('btnCloseModalResult');
 const confettiContainer = document.getElementById('confettiContainer');
 
@@ -990,19 +993,29 @@ async function runProtectedUpdate({
     }
 
     // FALLO DE LA NUEVA VERSIÓN (Auto-protección / conserva la versión anterior)
+    const detailedLog = [
+      data?.error ? `Error: ${data.error}` : '',
+      data?.logs ? `\n--- LOGS DEL FALLO ---\n${data.logs}` : ''
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .trim() || `HTTP ${res.status} al intentar actualizar "${appName}".`;
+
     showResultModal({
       type: 'warning',
       title: data?.rolledBack ? 'Rollback automático completado' : 'El archivo nuevo tenía un problema.',
-      desc: data?.error || 'El sistema antiguo sigue funcionando sin problemas.',
-      pill: '🛡️ Tranqui: cancelamos el paquete con error automáticamente para que tu app nunca se caiga.'
+      desc: data?.message || data?.error || 'El sistema antiguo sigue funcionando sin problemas.',
+      pill: '🛡️ Tranqui: cancelamos el paquete con error automáticamente para que tu app nunca se caiga.',
+      errorLog: detailedLog
     });
-  } catch (_err) {
+  } catch (err) {
     modalUpdating.classList.add('hidden');
     showResultModal({
       type: 'warning',
       title: 'Se cortó la conexión al subir',
       desc: 'El sistema antiguo sigue funcionando sin problemas.',
-      pill: 'Revisá tu Wi-Fi y volvé a intentarlo.'
+      pill: 'Revisá tu Wi-Fi y volvé a intentarlo.',
+      errorLog: err?.message ? `Detalle de red: ${err.message}` : 'Error de red o timeout al subir el paquete.'
     });
   } finally {
     isBusyDeploying = false;
@@ -1011,7 +1024,7 @@ async function runProtectedUpdate({
   }
 }
 
-function showResultModal({ type, title, desc, pill }) {
+function showResultModal({ type, title, desc, pill, errorLog = '' }) {
   resultModalBox.classList.remove('is-success', 'is-warning');
 
   if (type === 'success') {
@@ -1029,7 +1042,32 @@ function showResultModal({ type, title, desc, pill }) {
   resultModalTitle.textContent = title;
   resultModalDesc.textContent = desc;
   resultModalPill.textContent = pill;
+
+  if (resultModalLogWrap && resultModalLogPre) {
+    const cleanLog = String(errorLog || '').trim();
+    if (cleanLog && type !== 'success') {
+      resultModalLogPre.textContent = cleanLog;
+      resultModalLogWrap.classList.remove('hidden');
+      if (btnCopyResultErrorLog) btnCopyResultErrorLog.textContent = '📋 Copiar log';
+    } else {
+      resultModalLogPre.textContent = '';
+      resultModalLogWrap.classList.add('hidden');
+    }
+  }
+
   modalResult.classList.remove('hidden');
+}
+
+if (btnCopyResultErrorLog) {
+  btnCopyResultErrorLog.addEventListener('click', async () => {
+    const text = resultModalLogPre ? resultModalLogPre.textContent || '' : '';
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    btnCopyResultErrorLog.textContent = ok ? '✅ ¡Log copiado!' : '⚠️ Error al copiar';
+    setTimeout(() => {
+      btnCopyResultErrorLog.textContent = '📋 Copiar log';
+    }, 1800);
+  });
 }
 
 btnCloseModalResult.addEventListener('click', () => {

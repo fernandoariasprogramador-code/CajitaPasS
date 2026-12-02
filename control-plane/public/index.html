@@ -1542,7 +1542,7 @@
        MODAL DE RESPUESTA VISUAL (ÉXITO VERDE / AUTO-PROTECCIÓN NARANJA SUAVE)
        ======================================================================== -->
   <div id="modalResult" class="overlay hidden" role="alertdialog" aria-modal="true">
-    <div id="resultModalBox" class="modal-box is-success">
+    <div id="resultModalBox" class="modal-box is-success" style="max-width: 620px; max-height: 92vh; overflow-y: auto;">
       <div id="resultModalIcon" class="modal-icon">✔</div>
       <h2 id="resultModalTitle" class="modal-title">¡Sistema actualizado con éxito!</h2>
       <p id="resultModalDesc" class="modal-desc">
@@ -1550,6 +1550,15 @@
       </p>
       <div id="resultModalPill" class="modal-pill">
         Todo listo y funcionando sin cortes.
+      </div>
+      <div id="resultModalLogWrap" class="hidden" style="text-align: left; margin-bottom: 1.25rem; background: #05080c; border: 1px solid rgba(255, 179, 0, 0.45); border-radius: 12px; padding: 0.75rem;">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.45rem;">
+          <span style="font-size: 0.8rem; font-weight: 800; color: #ffd54f;">📋 Detalle / Log del fallo</span>
+          <button id="btnCopyResultErrorLog" type="button" class="btn btn-secondary btn-small" style="min-height: 30px; padding: 0.25rem 0.65rem; font-size: 0.78rem;">
+            📋 Copiar log
+          </button>
+        </div>
+        <pre id="resultModalLogPre" style="margin: 0; color: #e2edf5; font-family: 'Consolas', 'Courier New', monospace; font-size: 0.78rem; line-height: 1.45; max-height: 200px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;"></pre>
       </div>
       <button id="btnCloseModalResult" type="button" class="btn">
         🙌 ¡Genial, volver al panel!
