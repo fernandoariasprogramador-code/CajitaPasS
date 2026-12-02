@@ -3,6 +3,7 @@ package com.cajitapaas.ui
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -196,18 +197,75 @@ class MainActivity : Activity() {
     @SuppressLint("BatteryLife")
     private fun requestNotificationAndBatteryExemption() {
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERM_CODE)
-                }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERM_CODE)
+            } else {
+                promptBatteryAndXosExemptionIfNeeded()
             }
-            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:$packageName")
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NOTIFICATION_PERM_CODE) {
+            startPaaSService()
+            promptBatteryAndXosExemptionIfNeeded()
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun promptBatteryAndXosExemptionIfNeeded() {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val isIgnoringDoze = pm.isIgnoringBatteryOptimizations(packageName)
+        val prefs = getSharedPreferences("cps_battery_guard", Context.MODE_PRIVATE)
+        val xosGuideShown = prefs.getBoolean("xos_bg_guide_shown", false)
+
+        if (!isIgnoringDoze) {
+            AlertDialog.Builder(this)
+                .setTitle("Mantener activo con pantalla apagada")
+                .setMessage(
+                    "Para evitar que Android/XOS suspenda la app al apagar la pantalla, " +
+                    "permití la ejecución sin restricciones de batería."
+                )
+                .setPositiveButton("Permitir") { _, _ ->
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                            data = Uri.parse("package:$packageName")
+                        })
+                    }
                 }
-                startActivity(intent)
-            }
+                .setNegativeButton("Luego", null)
+                .show()
+            return
+        }
+
+        val isTranssionXos = Build.MANUFACTURER.equals("INFINIX", ignoreCase = true) ||
+            Build.MANUFACTURER.equals("TECNO", ignoreCase = true) ||
+            Build.MANUFACTURER.equals("ITEL", ignoreCase = true)
+
+        if (isTranssionXos && !xosGuideShown) {
+            prefs.edit().putBoolean("xos_bg_guide_shown", true).apply()
+            AlertDialog.Builder(this)
+                .setTitle("Ajuste requerido en XOS 15")
+                .setMessage(
+                    "XOS puede congelar procesos en pantalla apagada aunque Doze esté desactivado. " +
+                    "En la pantalla siguiente entrá a Batería y elegí \"Sin restricciones\"."
+                )
+                .setPositiveButton("Abrir ajustes") { _, _ ->
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
+                        })
+                    }
+                }
+                .setNegativeButton("Omitir", null)
+                .show()
         }
     }
 

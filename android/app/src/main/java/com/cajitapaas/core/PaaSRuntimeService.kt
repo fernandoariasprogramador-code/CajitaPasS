@@ -3,9 +3,12 @@ package com.cajitapaas.core
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -15,6 +18,7 @@ import android.system.Os
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.cajitapaas.R
+import com.cajitapaas.ui.MainActivity
 import kotlinx.coroutines.*
 import java.io.File
 import java.net.DatagramPacket
@@ -42,16 +46,34 @@ class PaaSRuntimeService : Service() {
     private var keepAliveJob: Job? = null
     private var embeddedServer: EmbeddedControlPlaneServer? = null
     private var networkFailoverManager: NetworkFailoverManager? = null
+    @Volatile
+    private var lastNotificationText: String = "Inicializando motor PaaS..."
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                runCatching {
+                    wakeLock?.acquire(10 * 60 * 1000L)
+                    if (wifiLock?.isHeld != true) wifiLock?.acquire()
+                }
+            }
+        }
+    }
+
+    private fun ensureForegroundNotification(statusText: String) {
+        lastNotificationText = statusText
+        val notif = buildNotification(statusText)
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notif)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val initialNotif = buildNotification("Inicializando motor PaaS...")
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIFICATION_ID, initialNotif)
-        }
+        ensureForegroundNotification("Inicializando motor PaaS...")
         acquireHardwareLocks()
         networkFailoverManager = NetworkFailoverManager(
             context = applicationContext,
@@ -86,6 +108,12 @@ class PaaSRuntimeService : Service() {
         }
         ensureTunnelRunning()
         ensureKeepAliveRunning()
+        val screenFilter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenOffReceiver, screenFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenOffReceiver, screenFilter)
+        }
     }
 
     private fun ensureKeepAliveRunning() {
@@ -93,7 +121,7 @@ class PaaSRuntimeService : Service() {
         keepAliveJob = serviceScope.launch {
             while (isActive) {
                 runCatching {
-                    if (wakeLock?.isHeld != true) wakeLock?.acquire()
+                    wakeLock?.acquire(10 * 60 * 1000L)
                     if (wifiLock?.isHeld != true) wifiLock?.acquire()
                     embeddedServer?.start()
 
@@ -363,6 +391,7 @@ class PaaSRuntimeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureForegroundNotification(lastNotificationText)
         serviceScope.launch {
             bootPaaSEngine()
         }
@@ -417,21 +446,46 @@ class PaaSRuntimeService : Service() {
     }
 
     private fun buildNotification(statusText: String): Notification {
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("CPS · CajitaPaaS Engine")
             .setContentText(statusText)
             .setSmallIcon(R.drawable.ic_cps_notification)
+            .setContentIntent(openAppIntent)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
 
     private fun updateNotification(statusText: String) {
+        lastNotificationText = statusText
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.notify(NOTIFICATION_ID, buildNotification(statusText))
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        runCatching {
+            val restartIntent = Intent(applicationContext, PaaSRuntimeService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                applicationContext.startForegroundService(restartIntent)
+            } else {
+                applicationContext.startService(restartIntent)
+            }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        runCatching { unregisterReceiver(screenOffReceiver) }
         tunnelJob?.cancel()
         networkFailoverManager?.stopMonitoring()
         serviceJob.cancel()
