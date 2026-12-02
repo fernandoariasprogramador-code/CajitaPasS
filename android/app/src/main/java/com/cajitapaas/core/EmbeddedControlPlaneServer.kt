@@ -2732,8 +2732,11 @@ class EmbeddedControlPlaneServer(
                         if (entryCounter > MAX_ZIP_ENTRIES) {
                             throw SecurityException("ZIP rechazado: supera el máximo de $MAX_ZIP_ENTRIES entradas.")
                         }
-                        val entryName = entry.name.replace('\\', '/').trimStart('/')
-                        if (entryName.isEmpty() || entryName.startsWith("__MACOSX")) continue
+                        var entryName = entry.name.replace('\\', '/').trimStart('/')
+                        while (entryName.startsWith("./")) {
+                            entryName = entryName.removePrefix("./")
+                        }
+                        if (entryName.isEmpty() || entryName == "." || entryName.startsWith("__MACOSX")) continue
 
                         val outFile = SecurityUtils.safeResolveWithin(targetDir, entryName)
                             ?: throw SecurityException("Entrada inválida o intento de ZipSlip bloqueado: ${entry.name}")
@@ -2786,8 +2789,11 @@ class EmbeddedControlPlaneServer(
                         var guard = 0
                         while (guard++ < MAX_ZIP_ENTRIES) {
                             val entry = zis.nextEntry ?: break
-                            val entryName = entry.name.replace('\\', '/').trimStart('/')
-                            if (entryName.isNotEmpty() && !entryName.startsWith("__MACOSX")) {
+                            var entryName = entry.name.replace('\\', '/').trimStart('/')
+                            while (entryName.startsWith("./")) {
+                                entryName = entryName.removePrefix("./")
+                            }
+                            if (entryName.isNotEmpty() && entryName != "." && !entryName.startsWith("__MACOSX")) {
                                 val outFile = SecurityUtils.safeResolveWithin(targetDir, entryName)
                                     ?: throw SecurityException("Entrada inválida o intento de ZipSlip bloqueado: ${entry.name}")
                                 if (entry.isDirectory) {

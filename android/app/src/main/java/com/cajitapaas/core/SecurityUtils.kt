@@ -240,7 +240,7 @@ object SecurityUtils {
         if (rawRelativePath.isEmpty() && !allowBaseDirSelf) return null
         if (CONTROL_CHAR_REGEX.containsMatchIn(rawRelativePath)) return null
 
-        val normalized = rawRelativePath.replace('\\', '/').trimStart('/')
+        val normalized = rawRelativePath.replace('\\', '/').trimStart('/').trimEnd('/')
         if (normalized.isEmpty()) {
             return if (allowBaseDirSelf) baseDir else null
         }
