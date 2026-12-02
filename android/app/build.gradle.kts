@@ -20,15 +20,15 @@ val resolvedVersionCode = (
 val resolvedVersionName = resolveConfigValue("cpsVersionName", "CPS_VERSION_NAME")
     .ifEmpty { "1.0.$resolvedVersionCode" }
 
-val keystorePath = resolveConfigValue("cpsKeystorePath", "CPS_KEYSTORE_PATH")
-val keystorePassword = resolveConfigValue("cpsKeystorePassword", "CPS_KEYSTORE_PASSWORD")
-val keyAlias = resolveConfigValue("cpsKeyAlias", "CPS_KEY_ALIAS")
-val keyPassword = resolveConfigValue("cpsKeyPassword", "CPS_KEY_PASSWORD")
-val hasReleaseSigning = keystorePath.isNotEmpty() &&
-    File(keystorePath).exists() &&
-    keystorePassword.isNotEmpty() &&
-    keyAlias.isNotEmpty() &&
-    keyPassword.isNotEmpty()
+val resolvedKeystorePath = resolveConfigValue("cpsKeystorePath", "CPS_KEYSTORE_PATH")
+val resolvedKeystorePassword = resolveConfigValue("cpsKeystorePassword", "CPS_KEYSTORE_PASSWORD")
+val resolvedKeyAlias = resolveConfigValue("cpsKeyAlias", "CPS_KEY_ALIAS")
+val resolvedKeyPassword = resolveConfigValue("cpsKeyPassword", "CPS_KEY_PASSWORD")
+val hasReleaseSigning = resolvedKeystorePath.isNotEmpty() &&
+    File(resolvedKeystorePath).exists() &&
+    resolvedKeystorePassword.isNotEmpty() &&
+    resolvedKeyAlias.isNotEmpty() &&
+    resolvedKeyPassword.isNotEmpty()
 
 android {
     namespace = "com.cajitapaas"
@@ -59,10 +59,10 @@ android {
     signingConfigs {
         create("release") {
             if (hasReleaseSigning) {
-                storeFile = file(keystorePath)
-                storePassword = keystorePassword
-                this.keyAlias = keyAlias
-                this.keyPassword = keyPassword
+                storeFile = file(resolvedKeystorePath)
+                storePassword = resolvedKeystorePassword
+                keyAlias = resolvedKeyAlias
+                keyPassword = resolvedKeyPassword
             }
         }
     }
