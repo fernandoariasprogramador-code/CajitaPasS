@@ -71,6 +71,11 @@ let activeSlots = {};
 
 let pm2Processes = [];
 
+let analyticsRetentionDays = 90;
+let previewAnalyticsPurged = false;
+let previewLog4xxEnabled = false;
+let previewErrorsPurged = false;
+
 let nextFreeBasePort = 3001;
 
 let databases = [
@@ -464,6 +469,147 @@ const server = http.createServer((req, res) => {
         ]
       })
     );
+  }
+
+  if (url.pathname === '/api/v1/analytics/summary' && req.method === 'GET') {
+    const reqApp = url.searchParams.get('app') || 'all';
+    const reqRange = url.searchParams.get('range') || '7d';
+    const apps = Object.keys(activeSlots).map((appName) => ({
+      appName,
+      appRole: activeSlots[appName].appRole || 'frontend',
+      routePath: activeSlots[appName].routePath || '/',
+      analyticsEnabled:
+        activeSlots[appName].analyticsEnabled !== undefined
+          ? Boolean(activeSlots[appName].analyticsEnabled)
+          : (activeSlots[appName].appRole || 'frontend') !== 'backend'
+    }));
+    const empty = previewAnalyticsPurged;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(
+      JSON.stringify({
+        app: reqApp,
+        range: reqRange,
+        retentionDays: analyticsRetentionDays,
+        apps,
+        totals: empty
+          ? { pageviews: 0, uniqueVisitors: 0, events: 0, eventRate: 0 }
+          : { pageviews: 428, uniqueVisitors: 264, events: 57, eventRate: 13.3 },
+        series: empty
+          ? []
+          : [
+              { bucket: '2026-11-26', pageviews: 42, uniques: 28, events: 5 },
+              { bucket: '2026-11-27', pageviews: 58, uniques: 37, events: 8 },
+              { bucket: '2026-11-28', pageviews: 61, uniques: 40, events: 9 },
+              { bucket: '2026-11-29', pageviews: 53, uniques: 33, events: 7 },
+              { bucket: '2026-11-30', pageviews: 74, uniques: 45, events: 11 },
+              { bucket: '2026-12-01', pageviews: 81, uniques: 49, events: 10 },
+              { bucket: '2026-12-02', pageviews: 59, uniques: 32, events: 7 }
+            ],
+        topPages: empty
+          ? []
+          : [
+              { path: '/', views: 215, uniques: 148 },
+              { path: '/productos', views: 112, uniques: 79 },
+              { path: '/contacto', views: 64, uniques: 51 },
+              { path: '/precios', views: 37, uniques: 29 }
+            ],
+        topEvents: empty
+          ? []
+          : [
+              { eventName: 'clic-comprar', clicks: 31, uniques: 26 },
+              { eventName: 'contacto-enviado', clicks: 18, uniques: 17 },
+              { eventName: 'whatsapp-soporte', clicks: 8, uniques: 8 }
+            ],
+        topReferrers: empty
+          ? []
+          : [
+              { referrer: 'Directo / Sin referrer', views: 245 },
+              { referrer: 'google.com', views: 121 },
+              { referrer: 'instagram.com', views: 62 }
+            ],
+        devices: empty ? [] : [{ label: 'mobile', views: 268 }, { label: 'desktop', views: 149 }, { label: 'tablet', views: 11 }],
+        countries: empty ? [] : [{ label: 'AR', views: 342 }, { label: 'UY', views: 44 }, { label: 'CL', views: 42 }],
+        recentEvents: empty
+          ? []
+          : [
+              { appName: apps[0]?.appName || 'tienda-front', eventName: 'clic-comprar', path: '/productos', metaJson: '{"plan":"pro"}', createdAt: '2026-12-02 13:45:12' },
+              { appName: apps[0]?.appName || 'tienda-front', eventName: 'contacto-enviado', path: '/contacto', metaJson: '{"origen":"home"}', createdAt: '2026-12-02 13:20:04' }
+            ]
+      })
+    );
+  }
+
+  if (url.pathname === '/api/v1/analytics/settings' && req.method === 'POST') {
+    readJsonBody(req).then((body) => {
+      if (body.appName && activeSlots[body.appName]) {
+        activeSlots[body.appName].analyticsEnabled = Boolean(body.analyticsEnabled);
+      }
+      if (body.retentionDays) {
+        analyticsRetentionDays = Math.min(365, Math.max(7, Number(body.retentionDays) || 90));
+      }
+      if (body.log4xxEnabled !== undefined) {
+        previewLog4xxEnabled = Boolean(body.log4xxEnabled);
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          status: 'success',
+          retentionDays: analyticsRetentionDays,
+          log4xxEnabled: previewLog4xxEnabled,
+          message: 'Configuración de analítica guardada.'
+        })
+      );
+    });
+    return;
+  }
+
+  if (url.pathname === '/api/v1/analytics/errors' && req.method === 'GET') {
+    const reqApp = url.searchParams.get('app') || 'all';
+    const reqRange = url.searchParams.get('range') || '7d';
+    const reqLevel = url.searchParams.get('level') || 'all';
+    const empty = previewErrorsPurged;
+    const sample = empty
+      ? []
+      : [
+          { id: 12, appName: 'api-pagos', source: 'http', method: 'POST', path: '/api/checkout', statusCode: 500, durationMs: 412, message: '{"error":"ER_LOCK_WAIT_TIMEOUT: Lock wait timeout exceeded"}', createdAt: '2026-12-02 13:52:10' },
+          { id: 11, appName: 'api-pagos', source: 'runtime', method: 'PROC', path: '/runtime', statusCode: 500, durationMs: 0, message: '[CPS-Watchdog] ⚠️ Proceso cayó inesperadamente (exit 1). Reiniciando...', createdAt: '2026-12-02 13:15:44' },
+          ...(previewLog4xxEnabled
+            ? [{ id: 10, appName: 'api-pagos', source: 'http', method: 'GET', path: '/api/pedidos/999', statusCode: 404, durationMs: 14, message: '{"error":"Pedido no encontrado"}', createdAt: '2026-12-02 12:48:02' }]
+            : [])
+        ];
+    const filtered = sample.filter((e) => {
+      if (reqLevel === '5xx') return e.source === 'http' && e.statusCode >= 500;
+      if (reqLevel === '4xx') return e.source === 'http' && e.statusCode >= 400 && e.statusCode < 500;
+      if (reqLevel === 'runtime') return e.source === 'runtime';
+      return true;
+    });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(
+      JSON.stringify({
+        app: reqApp,
+        range: reqRange,
+        level: reqLevel,
+        log4xxEnabled: previewLog4xxEnabled,
+        totals: {
+          total: sample.length,
+          count5xx: sample.filter((e) => e.source === 'http' && e.statusCode >= 500).length,
+          count4xx: sample.filter((e) => e.source === 'http' && e.statusCode >= 400 && e.statusCode < 500).length,
+          countRuntime: sample.filter((e) => e.source === 'runtime').length
+        },
+        errors: filtered
+      })
+    );
+  }
+
+  if (url.pathname === '/api/v1/analytics/purge' && req.method === 'POST') {
+    readJsonBody(req).then((body) => {
+      const target = body.target || 'all';
+      if (target === 'all' || target === 'traffic') previewAnalyticsPurged = true;
+      if (target === 'all' || target === 'errors') previewErrorsPurged = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'success', message: 'Registros vaciados en vista previa.' }));
+    });
+    return;
   }
 
   const safePath = url.pathname === '/' ? '/index.html' : url.pathname;

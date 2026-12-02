@@ -838,6 +838,9 @@
         <button class="tab-btn" data-tab="tab-resources" type="button">
           📊 4. Recursos (CPU / RAM / Disco)
         </button>
+        <button class="tab-btn" data-tab="tab-analytics" type="button">
+          📈 5. Analítica
+        </button>
       </div>
 
       <!-- PESTAÑA 1: SUBIR APPS (.ZIP O GITHUB) -->
@@ -1514,6 +1517,176 @@
               <button id="btnImportSystemBackup" type="button" class="btn btn-secondary btn-small">📤 Restaurar Backup (.ZIP)</button>
             </div>
             <div id="systemBackupStatusText" style="font-size: 0.82rem; color: var(--text-muted); margin-top: 0.65rem;"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PESTAÑA 5: ANALÍTICA WEB NATIVA (SIN COOKIES · MARIADB) -->
+      <section id="tab-analytics" class="tab-panel">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1.15rem;">
+          <div>
+            <h3 class="card-title" style="margin-bottom: 0.15rem;">📈 Analítica Web Integrada (Sin Cookies)</h3>
+            <p class="card-desc" style="margin-bottom: 0;">Tráfico real, visitantes únicos anónimos y clics personalizados almacenados en MariaDB sin instalar servicios externos.</p>
+          </div>
+          <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+            <select id="analyticsAppSelect" style="width: auto; min-height: 40px; padding: 0.4rem 0.75rem;">
+              <option value="all">🌐 Todas las apps</option>
+            </select>
+            <select id="analyticsRangeSelect" style="width: auto; min-height: 40px; padding: 0.4rem 0.75rem;">
+              <option value="24h">Últimas 24 h</option>
+              <option value="7d" selected>Últimos 7 días</option>
+              <option value="30d">Últimos 30 días</option>
+            </select>
+            <button id="btnRefreshAnalytics" type="button" class="btn btn-secondary btn-small">
+              🔄 Actualizar
+            </button>
+          </div>
+        </div>
+
+        <!-- Barra de Control por App y Retención -->
+        <div class="card" style="margin-bottom: 1.15rem; border-color: rgba(0, 229, 163, 0.35);">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.85rem;">
+            <div id="analyticsAppToggleWrap" style="display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap;">
+              <label style="display: flex; align-items: center; gap: 0.5rem; margin: 0; cursor: pointer; font-weight: 700;">
+                <input type="checkbox" id="analyticsAppToggleCheck" style="width: auto; min-height: auto; transform: scale(1.25);" />
+                <span id="analyticsAppToggleLabel">Analítica activa para esta app</span>
+              </label>
+              <span id="analyticsAppToggleHint" style="font-size: 0.8rem; color: var(--text-muted);">Seleccioná una app arriba para activar o desactivar su rastreo individual.</span>
+            </div>
+            <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+              <span style="font-size: 0.82rem; color: var(--text-muted);">Retención:</span>
+              <select id="analyticsRetentionSelect" style="width: auto; min-height: 36px; padding: 0.3rem 0.65rem; font-size: 0.85rem;">
+                <option value="30">30 días</option>
+                <option value="90" selected>90 días</option>
+                <option value="180">180 días</option>
+                <option value="365">365 días</option>
+              </select>
+              <button id="btnPurgeAnalytics" type="button" class="btn btn-danger btn-small" title="Vaciar historial de analítica">
+                🧹 Limpiar datos
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- KPIs Principales -->
+        <div class="grid" style="grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin-bottom: 1.15rem;">
+          <div class="card" style="border-color: rgba(0, 229, 163, 0.45);">
+            <div style="font-size: 0.82rem; color: var(--text-muted); font-weight: 700;">👁️ VISITAS (PAGEVIEWS)</div>
+            <div id="kpiAnalyticsViews" style="font-size: 2rem; font-weight: 800; color: var(--accent-mint); margin-top: 0.25rem;">0</div>
+          </div>
+          <div class="card" style="border-color: rgba(24, 144, 255, 0.45);">
+            <div style="font-size: 0.82rem; color: var(--text-muted); font-weight: 700;">🧑 VISITANTES ÚNICOS</div>
+            <div id="kpiAnalyticsUniques" style="font-size: 2rem; font-weight: 800; color: #52a9ff; margin-top: 0.25rem;">0</div>
+          </div>
+          <div class="card" style="border-color: rgba(255, 179, 0, 0.45);">
+            <div style="font-size: 0.82rem; color: var(--text-muted); font-weight: 700;">🖱️ CLICS / EVENTOS</div>
+            <div id="kpiAnalyticsEvents" style="font-size: 2rem; font-weight: 800; color: #ffd54f; margin-top: 0.25rem;">0</div>
+          </div>
+          <div class="card" style="border-color: rgba(168, 85, 247, 0.45);">
+            <div style="font-size: 0.82rem; color: var(--text-muted); font-weight: 700;">⚡ TASA DE CLICS</div>
+            <div id="kpiAnalyticsRate" style="font-size: 2rem; font-weight: 800; color: #c084fc; margin-top: 0.25rem;">0%</div>
+          </div>
+        </div>
+
+        <!-- Gráfico Temporal SVG Offline -->
+        <div class="card" style="margin-bottom: 1.15rem;">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.75rem;">
+            <h3 class="card-title" style="margin-bottom: 0;">📊 Evolución de Visitas y Clics</h3>
+            <div style="display: flex; gap: 0.85rem; font-size: 0.8rem; color: var(--text-muted);">
+              <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#00e5a3;margin-right:4px;"></span>Visitas</span>
+              <span><span style="display:inline-block;width:10px;height:10px;border-radius:2px;background:#ffb300;margin-right:4px;"></span>Clics / Eventos</span>
+            </div>
+          </div>
+          <div id="analyticsChartContainer" style="width: 100%; min-height: 190px;">
+            <div style="color: var(--text-muted); font-size: 0.86rem; padding: 2rem 0; text-align: center;">Cargando gráfico...</div>
+          </div>
+        </div>
+
+        <!-- Tablas Detalladas -->
+        <div class="grid" style="margin-bottom: 1.15rem;">
+          <div class="card">
+            <h3 class="card-title">📄 Páginas Más Vistas</h3>
+            <div id="analyticsTopPages" style="font-size: 0.86rem; color: var(--text-muted);">Sin datos todavía.</div>
+          </div>
+          <div class="card">
+            <h3 class="card-title">🖱️ Clics y Eventos Personalizados</h3>
+            <div id="analyticsTopEvents" style="font-size: 0.86rem; color: var(--text-muted);">Sin clics registrados todavía.</div>
+          </div>
+        </div>
+
+        <div class="grid" style="margin-bottom: 1.15rem;">
+          <div class="card">
+            <h3 class="card-title">🔗 Fuentes de Tráfico (Referrers)</h3>
+            <div id="analyticsTopReferrers" style="font-size: 0.86rem; color: var(--text-muted);">Sin datos todavía.</div>
+          </div>
+          <div class="card">
+            <h3 class="card-title">📱 Dispositivos y 🌍 Países</h3>
+            <div id="analyticsDevicesCountries" style="font-size: 0.86rem; color: var(--text-muted);">Sin datos todavía.</div>
+          </div>
+        </div>
+
+        <!-- Eventos Recientes y Guía de Integración de Clics -->
+        <div class="grid">
+          <div class="card">
+            <h3 class="card-title">⚡ Últimos Clics / Eventos</h3>
+            <div id="analyticsRecentEvents" style="font-size: 0.84rem; color: var(--text-muted);">Sin eventos recientes.</div>
+          </div>
+          <div class="card" style="border-color: rgba(24, 144, 255, 0.4);">
+            <h3 class="card-title">🧩 Cómo Medir Clics en Botones y Formularios</h3>
+            <p class="card-desc" style="margin-bottom: 0.6rem;">
+              En sitios <strong>Frontend</strong> el tracker <code>/_cps_m.js</code> se inyecta automáticamente. Solo agregá <code>data-cps-event</code> a tus botones o enlaces:
+            </p>
+            <pre style="background: var(--bg-input); border: 1px solid var(--border); border-radius: 10px; padding: 0.75rem; font-size: 0.78rem; color: var(--accent-mint); overflow-x: auto; margin: 0 0 0.65rem 0;">&lt;button data-cps-event="clic-comprar" data-cps-event-plan="pro"&gt;
+  Comprar
+&lt;/button&gt;
+
+&lt;!-- O desde JavaScript (ej. al enviar formulario): --&gt;
+&lt;script&gt;window.CPS_TRACK &amp;&amp; window.CPS_TRACK('contacto-enviado', { origen: 'home' });&lt;/script&gt;</pre>
+            <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+              <button id="btnCopyAnalyticsSnippet" type="button" class="btn btn-secondary btn-small">📋 Copiar Ejemplo</button>
+              <span style="font-size: 0.78rem; color: var(--text-muted);">En apps <strong>Fullstack</strong> (.NET / Node SSR), sumá <code>&lt;script defer src="/_cps_m.js"&gt;&lt;/script&gt;</code> en tu layout para medir clics.</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Logs Persistentes de Errores de APIs -->
+        <div class="card" style="margin-top: 1.15rem; border-color: rgba(255, 82, 82, 0.45);">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 0.85rem;">
+            <div>
+              <h3 class="card-title" style="margin-bottom: 0.15rem;">🚨 Logs de Errores de APIs (Persistente en MariaDB)</h3>
+              <p class="card-desc" style="margin-bottom: 0;">Registra automáticamente respuestas <strong>5xx</strong>, fallos de conexión y caídas de runtime (con límite anti-tormenta y sin guardar credenciales).</p>
+            </div>
+            <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+              <label style="display: flex; align-items: center; gap: 0.45rem; margin: 0; cursor: pointer; font-size: 0.84rem; font-weight: 700; background: var(--bg-input); border: 1px solid var(--border); padding: 0.38rem 0.7rem; border-radius: 8px;">
+                <input type="checkbox" id="analyticsLog4xxCheck" style="width: auto; min-height: auto; transform: scale(1.15);" />
+                Capturar 4xx (400–499)
+              </label>
+              <select id="analyticsErrorLevelSelect" style="width: auto; min-height: 36px; padding: 0.32rem 0.65rem; font-size: 0.85rem;">
+                <option value="all" selected>Todos (5xx / 4xx / Runtime)</option>
+                <option value="5xx">Solo HTTP 5xx</option>
+                <option value="4xx">Solo HTTP 4xx</option>
+                <option value="runtime">Solo Runtime / Crash</option>
+              </select>
+              <button id="btnPurgeApiErrors" type="button" class="btn btn-danger btn-small" title="Vaciar solo los logs de errores API">
+                🧹 Limpiar errores
+              </button>
+            </div>
+          </div>
+
+          <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 0.85rem; font-size: 0.82rem;">
+            <span style="background: rgba(255, 82, 82, 0.16); border: 1px solid rgba(255, 82, 82, 0.4); color: #ff8a80; padding: 0.25rem 0.65rem; border-radius: 8px; font-weight: 700;">
+              HTTP 5xx: <span id="errCount5xx">0</span>
+            </span>
+            <span style="background: rgba(255, 179, 0, 0.16); border: 1px solid rgba(255, 179, 0, 0.4); color: #ffd54f; padding: 0.25rem 0.65rem; border-radius: 8px; font-weight: 700;">
+              HTTP 4xx: <span id="errCount4xx">0</span>
+            </span>
+            <span style="background: rgba(168, 85, 247, 0.16); border: 1px solid rgba(168, 85, 247, 0.4); color: #d8b4fe; padding: 0.25rem 0.65rem; border-radius: 8px; font-weight: 700;">
+              Runtime / Crash: <span id="errCountRuntime">0</span>
+            </span>
+          </div>
+
+          <div id="analyticsApiErrorsList" style="max-height: 340px; overflow-y: auto; font-size: 0.84rem; color: var(--text-muted);">
+            Sin errores de API registrados en este período.
           </div>
         </div>
       </section>

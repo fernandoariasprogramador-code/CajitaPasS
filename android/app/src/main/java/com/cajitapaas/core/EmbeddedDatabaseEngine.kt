@@ -43,6 +43,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         const val DEFAULT_DB_USER = "cajita_admin"
         const val DEFAULT_DB_PASS = "cajitapaas2026"
         const val DEFAULT_DB_NAME = "cajitapaas"
+        const val ANALYTICS_DB_NAME = "_cps_analytics"
         private const val BUNDLE_ASSET_NAME = "mariadb_alpine_bundle.zip"
         private const val BUNDLE_VERSION_MARKER = ".alpine_mariadb_v6_ready"
         private const val DOTNET_BUNDLE_ASSET_NAME = "dotnet_alpine_bundle.zip"
@@ -91,6 +92,9 @@ class EmbeddedDatabaseEngine(private val context: Context) {
 
     private val executor = Executors.newCachedThreadPool()
     private val watchdogStarted = AtomicBoolean(false)
+
+    @Volatile
+    private var analyticsSchemaReady = false
 
     @Volatile
     private var mariadbProcess: Process? = null
@@ -705,7 +709,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
     fun listUserDatabases(): List<String> {
         val dbListRes = runMariaDbCli(null, "SHOW DATABASES;")
         if (dbListRes.exitCode != 0) return emptyList()
-        val systemSchemas = setOf("information_schema", "performance_schema", "mysql", "sys")
+        val systemSchemas = setOf("information_schema", "performance_schema", "mysql", "sys", ANALYTICS_DB_NAME)
         val lines = dbListRes.stdout.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val dbNames = if (lines.size > 1) lines.drop(1) else emptyList()
         return dbNames.filter { !systemSchemas.contains(it.lowercase()) }
@@ -719,7 +723,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
             return arr
         }
 
-        val systemSchemas = setOf("information_schema", "performance_schema", "mysql", "sys")
+        val systemSchemas = setOf("information_schema", "performance_schema", "mysql", "sys", ANALYTICS_DB_NAME)
         val lines = dbListRes.stdout.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val dbNames = if (lines.size > 1) lines.drop(1) else emptyList()
 
@@ -1173,5 +1177,469 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         } catch (_: Exception) {
             // Cierre normal del stream
         }
+    }
+
+    // ========================================================================
+    // ANALÍTICA WEB NATIVA (_cps_analytics EN MARIADB)
+    // ========================================================================
+
+    data class AnalyticsPageviewRow(
+        val appName: String,
+        val path: String,
+        val referrer: String,
+        val country: String,
+        val device: String,
+        val browser: String,
+        val visitorHash: String,
+        val createdAtSec: Long
+    )
+
+    data class AnalyticsEventRow(
+        val appName: String,
+        val eventName: String,
+        val path: String,
+        val metaJson: String,
+        val visitorHash: String,
+        val createdAtSec: Long
+    )
+
+    data class AnalyticsApiErrorRow(
+        val appName: String,
+        val source: String,
+        val method: String,
+        val path: String,
+        val statusCode: Int,
+        val durationMs: Int,
+        val message: String,
+        val createdAtSec: Long
+    )
+
+    private fun cleanAnalyticsValue(raw: String?, maxLen: Int): String {
+        val cleaned = (raw ?: "")
+            .replace('\t', ' ')
+            .replace(Regex("[\\u0000-\\u001F\\u007F]"), "")
+            .trim()
+        val clipped = if (cleaned.length > maxLen) cleaned.substring(0, maxLen) else cleaned
+        return escapeSqlLiteral(clipped)
+    }
+
+    @Synchronized
+    fun ensureAnalyticsSchema(): Boolean {
+        if (analyticsSchemaReady && isDaemonHealthy()) return true
+        if (!ensureMariaDbDaemonRunning()) return false
+
+        val sql = """
+            CREATE DATABASE IF NOT EXISTS `$ANALYTICS_DB_NAME` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+            CREATE TABLE IF NOT EXISTS `$ANALYTICS_DB_NAME`.`cps_pageviews` (
+                `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                `app_name` VARCHAR(64) NOT NULL,
+                `path` VARCHAR(255) NOT NULL,
+                `referrer` VARCHAR(160) NOT NULL DEFAULT '',
+                `country` VARCHAR(16) NOT NULL DEFAULT '',
+                `device` VARCHAR(24) NOT NULL DEFAULT 'desktop',
+                `browser` VARCHAR(32) NOT NULL DEFAULT 'Otro',
+                `visitor_hash` CHAR(64) NOT NULL,
+                `created_at` DATETIME NOT NULL,
+                KEY `idx_pv_app_time` (`app_name`, `created_at`),
+                KEY `idx_pv_time` (`created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            CREATE TABLE IF NOT EXISTS `$ANALYTICS_DB_NAME`.`cps_events` (
+                `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                `app_name` VARCHAR(64) NOT NULL,
+                `event_name` VARCHAR(80) NOT NULL,
+                `path` VARCHAR(255) NOT NULL DEFAULT '/',
+                `meta_json` VARCHAR(512) NOT NULL DEFAULT '{}',
+                `visitor_hash` CHAR(64) NOT NULL,
+                `created_at` DATETIME NOT NULL,
+                KEY `idx_ev_app_time` (`app_name`, `created_at`),
+                KEY `idx_ev_app_name_time` (`app_name`, `event_name`, `created_at`),
+                KEY `idx_ev_time` (`created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            CREATE TABLE IF NOT EXISTS `$ANALYTICS_DB_NAME`.`cps_api_errors` (
+                `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                `app_name` VARCHAR(64) NOT NULL,
+                `source` VARCHAR(16) NOT NULL DEFAULT 'http',
+                `method` VARCHAR(12) NOT NULL DEFAULT '',
+                `path` VARCHAR(255) NOT NULL DEFAULT '/',
+                `status_code` INT NOT NULL DEFAULT 500,
+                `duration_ms` INT NOT NULL DEFAULT 0,
+                `message` VARCHAR(512) NOT NULL DEFAULT '',
+                `created_at` DATETIME NOT NULL,
+                KEY `idx_err_app_time` (`app_name`, `created_at`),
+                KEY `idx_err_status_time` (`status_code`, `created_at`),
+                KEY `idx_err_time` (`created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """.trimIndent()
+
+        val res = runMariaDbCli(null, sql)
+        if (res.exitCode != 0) {
+            Log.w(TAG, "No se pudo inicializar el esquema $ANALYTICS_DB_NAME: ${res.stderr}")
+            return false
+        }
+        analyticsSchemaReady = true
+        return true
+    }
+
+    fun insertAnalyticsBatch(
+        pageviews: List<AnalyticsPageviewRow>,
+        events: List<AnalyticsEventRow>,
+        apiErrors: List<AnalyticsApiErrorRow> = emptyList()
+    ): Boolean {
+        if (pageviews.isEmpty() && events.isEmpty() && apiErrors.isEmpty()) return true
+        if (!ensureAnalyticsSchema()) return false
+
+        val sql = buildString {
+            if (pageviews.isNotEmpty()) {
+                append("INSERT INTO `cps_pageviews` (`app_name`,`path`,`referrer`,`country`,`device`,`browser`,`visitor_hash`,`created_at`) VALUES ")
+                pageviews.forEachIndexed { idx, pv ->
+                    if (idx > 0) append(',')
+                    val app = cleanAnalyticsValue(pv.appName, 64)
+                    val path = cleanAnalyticsValue(pv.path, 255)
+                    val ref = cleanAnalyticsValue(pv.referrer, 160)
+                    val country = cleanAnalyticsValue(pv.country, 16)
+                    val device = cleanAnalyticsValue(pv.device, 24)
+                    val browser = cleanAnalyticsValue(pv.browser, 32)
+                    val vHash = cleanAnalyticsValue(pv.visitorHash, 64)
+                    val ts = pv.createdAtSec.coerceAtLeast(0L)
+                    append("('$app','$path','$ref','$country','$device','$browser','$vHash',FROM_UNIXTIME($ts))")
+                }
+                append(';')
+            }
+            if (events.isNotEmpty()) {
+                append("INSERT INTO `cps_events` (`app_name`,`event_name`,`path`,`meta_json`,`visitor_hash`,`created_at`) VALUES ")
+                events.forEachIndexed { idx, ev ->
+                    if (idx > 0) append(',')
+                    val app = cleanAnalyticsValue(ev.appName, 64)
+                    val evName = cleanAnalyticsValue(ev.eventName, 80)
+                    val path = cleanAnalyticsValue(ev.path, 255)
+                    val meta = cleanAnalyticsValue(ev.metaJson, 512)
+                    val vHash = cleanAnalyticsValue(ev.visitorHash, 64)
+                    val ts = ev.createdAtSec.coerceAtLeast(0L)
+                    append("('$app','$evName','$path','$meta','$vHash',FROM_UNIXTIME($ts))")
+                }
+                append(';')
+            }
+            if (apiErrors.isNotEmpty()) {
+                append("INSERT INTO `cps_api_errors` (`app_name`,`source`,`method`,`path`,`status_code`,`duration_ms`,`message`,`created_at`) VALUES ")
+                apiErrors.forEachIndexed { idx, err ->
+                    if (idx > 0) append(',')
+                    val app = cleanAnalyticsValue(err.appName, 64)
+                    val src = cleanAnalyticsValue(err.source, 16)
+                    val method = cleanAnalyticsValue(err.method, 12)
+                    val path = cleanAnalyticsValue(err.path, 255)
+                    val code = err.statusCode.coerceIn(0, 999)
+                    val dur = err.durationMs.coerceAtLeast(0)
+                    val msg = cleanAnalyticsValue(err.message, 512)
+                    val ts = err.createdAtSec.coerceAtLeast(0L)
+                    append("('$app','$src','$method','$path',$code,$dur,'$msg',FROM_UNIXTIME($ts))")
+                }
+                append(';')
+            }
+        }
+
+        val res = runMariaDbCli(ANALYTICS_DB_NAME, sql)
+        if (res.exitCode != 0) {
+            Log.w(TAG, "Error guardando lote de analítica en MariaDB: ${res.stderr}")
+            return false
+        }
+        return true
+    }
+
+    private fun queryAnalyticsRows(sql: String): List<List<String>> {
+        val res = runMariaDbCli(ANALYTICS_DB_NAME, sql)
+        if (res.exitCode != 0) return emptyList()
+        val lines = res.stdout.lines().filter { it.isNotEmpty() }
+        if (lines.size <= 1) return emptyList()
+        return lines.drop(1).map { it.split('\t') }
+    }
+
+    fun queryAnalyticsSummary(appName: String?, range: String): JSONObject {
+        if (!ensureAnalyticsSchema()) {
+            throw IllegalStateException("MariaDB no está disponible para consultar analítica.")
+        }
+
+        val cleanRange = when (range.lowercase()) {
+            "24h" -> "24h"
+            "30d" -> "30d"
+            else -> "7d"
+        }
+        val intervalSql = when (cleanRange) {
+            "24h" -> "INTERVAL 24 HOUR"
+            "30d" -> "INTERVAL 30 DAY"
+            else -> "INTERVAL 7 DAY"
+        }
+        val bucketExpr = if (cleanRange == "24h") {
+            "DATE_FORMAT(created_at, '%Y-%m-%d %H:00')"
+        } else {
+            "DATE_FORMAT(created_at, '%Y-%m-%d')"
+        }
+
+        val safeApp = appName?.trim()?.takeIf { it.isNotEmpty() && it != "all" }?.let {
+            SecurityUtils.requireValidAppName(it)
+        }
+        val appFilter = if (safeApp != null) {
+            "app_name = '${escapeSqlLiteral(safeApp)}' AND "
+        } else {
+            ""
+        }
+
+        val pvTotalsRow = queryAnalyticsRows(
+            "SELECT COUNT(*), COUNT(DISTINCT visitor_hash) FROM `cps_pageviews` WHERE ${appFilter}created_at >= NOW() - $intervalSql;"
+        ).firstOrNull()
+        val totalViews = pvTotalsRow?.getOrNull(0)?.toLongOrNull() ?: 0L
+        val uniqueVisitors = pvTotalsRow?.getOrNull(1)?.toLongOrNull() ?: 0L
+
+        val evTotalsRow = queryAnalyticsRows(
+            "SELECT COUNT(*) FROM `cps_events` WHERE ${appFilter}created_at >= NOW() - $intervalSql;"
+        ).firstOrNull()
+        val totalEvents = evTotalsRow?.getOrNull(0)?.toLongOrNull() ?: 0L
+
+        val eventRate = if (totalViews > 0L) {
+            kotlin.math.round((totalEvents.toDouble() / totalViews.toDouble()) * 1000.0) / 10.0
+        } else 0.0
+
+        // Serie temporal combinada (visitas + eventos)
+        val seriesMap = linkedMapOf<String, Triple<Long, Long, Long>>()
+        val pvSeriesRows = queryAnalyticsRows(
+            "SELECT $bucketExpr AS b, COUNT(*), COUNT(DISTINCT visitor_hash) FROM `cps_pageviews` WHERE ${appFilter}created_at >= NOW() - $intervalSql GROUP BY b ORDER BY b ASC;"
+        )
+        for (r in pvSeriesRows) {
+            val b = r.getOrNull(0)?.takeIf { it.isNotBlank() } ?: continue
+            val v = r.getOrNull(1)?.toLongOrNull() ?: 0L
+            val u = r.getOrNull(2)?.toLongOrNull() ?: 0L
+            seriesMap[b] = Triple(v, u, 0L)
+        }
+        val evSeriesRows = queryAnalyticsRows(
+            "SELECT $bucketExpr AS b, COUNT(*) FROM `cps_events` WHERE ${appFilter}created_at >= NOW() - $intervalSql GROUP BY b ORDER BY b ASC;"
+        )
+        for (r in evSeriesRows) {
+            val b = r.getOrNull(0)?.takeIf { it.isNotBlank() } ?: continue
+            val e = r.getOrNull(1)?.toLongOrNull() ?: 0L
+            val prev = seriesMap[b] ?: Triple(0L, 0L, 0L)
+            seriesMap[b] = Triple(prev.first, prev.second, e)
+        }
+        val seriesArr = JSONArray()
+        seriesMap.keys.sorted().forEach { bucket ->
+            val t = seriesMap[bucket] ?: Triple(0L, 0L, 0L)
+            seriesArr.put(
+                JSONObject()
+                    .put("bucket", bucket)
+                    .put("pageviews", t.first)
+                    .put("uniques", t.second)
+                    .put("events", t.third)
+            )
+        }
+
+        val topPagesArr = JSONArray()
+        queryAnalyticsRows(
+            "SELECT path, COUNT(*) AS views, COUNT(DISTINCT visitor_hash) AS uniq FROM `cps_pageviews` WHERE ${appFilter}created_at >= NOW() - $intervalSql GROUP BY path ORDER BY views DESC LIMIT 10;"
+        ).forEach { r ->
+            topPagesArr.put(
+                JSONObject()
+                    .put("path", r.getOrNull(0) ?: "/")
+                    .put("views", r.getOrNull(1)?.toLongOrNull() ?: 0L)
+                    .put("uniques", r.getOrNull(2)?.toLongOrNull() ?: 0L)
+            )
+        }
+
+        val topEventsArr = JSONArray()
+        queryAnalyticsRows(
+            "SELECT event_name, COUNT(*) AS clicks, COUNT(DISTINCT visitor_hash) AS uniq FROM `cps_events` WHERE ${appFilter}created_at >= NOW() - $intervalSql GROUP BY event_name ORDER BY clicks DESC LIMIT 10;"
+        ).forEach { r ->
+            topEventsArr.put(
+                JSONObject()
+                    .put("eventName", r.getOrNull(0) ?: "")
+                    .put("clicks", r.getOrNull(1)?.toLongOrNull() ?: 0L)
+                    .put("uniques", r.getOrNull(2)?.toLongOrNull() ?: 0L)
+            )
+        }
+
+        val topReferrersArr = JSONArray()
+        queryAnalyticsRows(
+            "SELECT CASE WHEN referrer = '' THEN 'Directo / Sin referrer' ELSE referrer END AS ref_src, COUNT(*) AS views FROM `cps_pageviews` WHERE ${appFilter}created_at >= NOW() - $intervalSql GROUP BY ref_src ORDER BY views DESC LIMIT 8;"
+        ).forEach { r ->
+            topReferrersArr.put(
+                JSONObject()
+                    .put("referrer", r.getOrNull(0) ?: "Directo / Sin referrer")
+                    .put("views", r.getOrNull(1)?.toLongOrNull() ?: 0L)
+            )
+        }
+
+        val devicesArr = JSONArray()
+        queryAnalyticsRows(
+            "SELECT device, COUNT(*) AS views FROM `cps_pageviews` WHERE ${appFilter}created_at >= NOW() - $intervalSql GROUP BY device ORDER BY views DESC LIMIT 6;"
+        ).forEach { r ->
+            devicesArr.put(
+                JSONObject()
+                    .put("label", r.getOrNull(0) ?: "desktop")
+                    .put("views", r.getOrNull(1)?.toLongOrNull() ?: 0L)
+            )
+        }
+
+        val countriesArr = JSONArray()
+        queryAnalyticsRows(
+            "SELECT CASE WHEN country = '' THEN 'LAN / Local' ELSE country END AS ctry, COUNT(*) AS views FROM `cps_pageviews` WHERE ${appFilter}created_at >= NOW() - $intervalSql GROUP BY ctry ORDER BY views DESC LIMIT 8;"
+        ).forEach { r ->
+            countriesArr.put(
+                JSONObject()
+                    .put("label", r.getOrNull(0) ?: "LAN / Local")
+                    .put("views", r.getOrNull(1)?.toLongOrNull() ?: 0L)
+            )
+        }
+
+        val recentEventsArr = JSONArray()
+        queryAnalyticsRows(
+            "SELECT app_name, event_name, path, meta_json, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') FROM `cps_events` WHERE ${appFilter}created_at >= NOW() - $intervalSql ORDER BY id DESC LIMIT 12;"
+        ).forEach { r ->
+            recentEventsArr.put(
+                JSONObject()
+                    .put("appName", r.getOrNull(0) ?: "")
+                    .put("eventName", r.getOrNull(1) ?: "")
+                    .put("path", r.getOrNull(2) ?: "/")
+                    .put("metaJson", r.getOrNull(3) ?: "{}")
+                    .put("createdAt", r.getOrNull(4) ?: "")
+            )
+        }
+
+        return JSONObject()
+            .put("app", safeApp ?: "all")
+            .put("range", cleanRange)
+            .put(
+                "totals",
+                JSONObject()
+                    .put("pageviews", totalViews)
+                    .put("uniqueVisitors", uniqueVisitors)
+                    .put("events", totalEvents)
+                    .put("eventRate", eventRate)
+            )
+            .put("series", seriesArr)
+            .put("topPages", topPagesArr)
+            .put("topEvents", topEventsArr)
+            .put("topReferrers", topReferrersArr)
+            .put("devices", devicesArr)
+            .put("countries", countriesArr)
+            .put("recentEvents", recentEventsArr)
+    }
+
+    fun queryApiErrors(appName: String?, range: String, level: String): JSONObject {
+        if (!ensureAnalyticsSchema()) {
+            throw IllegalStateException("MariaDB no está disponible para consultar logs de errores.")
+        }
+
+        val cleanRange = when (range.lowercase()) {
+            "24h" -> "24h"
+            "30d" -> "30d"
+            else -> "7d"
+        }
+        val intervalSql = when (cleanRange) {
+            "24h" -> "INTERVAL 24 HOUR"
+            "30d" -> "INTERVAL 30 DAY"
+            else -> "INTERVAL 7 DAY"
+        }
+        val cleanLevel = when (level.lowercase()) {
+            "5xx" -> "5xx"
+            "4xx" -> "4xx"
+            "runtime" -> "runtime"
+            else -> "all"
+        }
+        val safeApp = appName?.trim()?.takeIf { it.isNotEmpty() && it != "all" }?.let {
+            SecurityUtils.requireValidAppName(it)
+        }
+        val appFilter = if (safeApp != null) {
+            "app_name = '${escapeSqlLiteral(safeApp)}' AND "
+        } else {
+            ""
+        }
+
+        val countsRow = queryAnalyticsRows(
+            """
+            SELECT
+              COUNT(*),
+              COALESCE(SUM(CASE WHEN source = 'http' AND status_code >= 500 THEN 1 ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN source = 'http' AND status_code BETWEEN 400 AND 499 THEN 1 ELSE 0 END), 0),
+              COALESCE(SUM(CASE WHEN source = 'runtime' THEN 1 ELSE 0 END), 0)
+            FROM `cps_api_errors`
+            WHERE ${appFilter}created_at >= NOW() - $intervalSql;
+            """.trimIndent()
+        ).firstOrNull()
+
+        val levelClause = when (cleanLevel) {
+            "5xx" -> "source = 'http' AND status_code >= 500 AND "
+            "4xx" -> "source = 'http' AND status_code BETWEEN 400 AND 499 AND "
+            "runtime" -> "source = 'runtime' AND "
+            else -> ""
+        }
+
+        val errorsArr = JSONArray()
+        queryAnalyticsRows(
+            "SELECT id, app_name, source, method, path, status_code, duration_ms, message, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s') FROM `cps_api_errors` WHERE $appFilter${levelClause}created_at >= NOW() - $intervalSql ORDER BY id DESC LIMIT 60;"
+        ).forEach { r ->
+            errorsArr.put(
+                JSONObject()
+                    .put("id", r.getOrNull(0)?.toLongOrNull() ?: 0L)
+                    .put("appName", r.getOrNull(1) ?: "")
+                    .put("source", r.getOrNull(2) ?: "http")
+                    .put("method", r.getOrNull(3) ?: "")
+                    .put("path", r.getOrNull(4) ?: "/")
+                    .put("statusCode", r.getOrNull(5)?.toIntOrNull() ?: 500)
+                    .put("durationMs", r.getOrNull(6)?.toIntOrNull() ?: 0)
+                    .put("message", r.getOrNull(7) ?: "")
+                    .put("createdAt", r.getOrNull(8) ?: "")
+            )
+        }
+
+        return JSONObject()
+            .put("app", safeApp ?: "all")
+            .put("range", cleanRange)
+            .put("level", cleanLevel)
+            .put(
+                "totals",
+                JSONObject()
+                    .put("total", countsRow?.getOrNull(0)?.toLongOrNull() ?: 0L)
+                    .put("count5xx", countsRow?.getOrNull(1)?.toLongOrNull() ?: 0L)
+                    .put("count4xx", countsRow?.getOrNull(2)?.toLongOrNull() ?: 0L)
+                    .put("countRuntime", countsRow?.getOrNull(3)?.toLongOrNull() ?: 0L)
+            )
+            .put("errors", errorsArr)
+    }
+
+    fun purgeAnalyticsData(appName: String?, olderThanDays: Int, target: String = "all"): JSONObject {
+        if (!ensureAnalyticsSchema()) {
+            return JSONObject().put("status", "skipped").put("message", "MariaDB no está disponible.")
+        }
+        val safeApp = appName?.trim()?.takeIf { it.isNotEmpty() && it != "all" }?.let {
+            SecurityUtils.requireValidAppName(it)
+        }
+        val appClause = if (safeApp != null) "app_name = '${escapeSqlLiteral(safeApp)}'" else ""
+        val timeClause = if (olderThanDays > 0) "created_at < NOW() - INTERVAL $olderThanDays DAY" else ""
+        val whereSql = listOf(appClause, timeClause).filter { it.isNotEmpty() }.joinToString(" AND ")
+        val fullWhere = if (whereSql.isNotEmpty()) " WHERE $whereSql" else ""
+
+        val cleanTarget = target.lowercase()
+        val sql = buildString {
+            if (cleanTarget == "all" || cleanTarget == "traffic") {
+                append("DELETE FROM `cps_pageviews`$fullWhere; DELETE FROM `cps_events`$fullWhere;")
+            }
+            if (cleanTarget == "all" || cleanTarget == "errors") {
+                append("DELETE FROM `cps_api_errors`$fullWhere;")
+            }
+        }
+        if (sql.isEmpty()) {
+            return JSONObject().put("status", "skipped").put("message", "Objetivo de limpieza no válido.")
+        }
+        val res = runMariaDbCli(ANALYTICS_DB_NAME, sql)
+        if (res.exitCode != 0) {
+            throw IllegalStateException(res.stderr.trim().ifEmpty { "Error limpiando datos de analítica." })
+        }
+        return JSONObject()
+            .put("status", "success")
+            .put(
+                "message",
+                when {
+                    olderThanDays > 0 -> "Registros anteriores a $olderThanDays días eliminados."
+                    cleanTarget == "errors" -> "Logs de errores de API vaciados correctamente."
+                    else -> "Historial de analítica vaciado correctamente."
+                }
+            )
     }
 }

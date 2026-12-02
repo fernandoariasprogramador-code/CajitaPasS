@@ -27,8 +27,13 @@ import java.net.URLDecoder
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -60,6 +65,19 @@ class EmbeddedControlPlaneServer(
         private const val MAX_ZIP_COMPRESSION_RATIO = 100L
         private const val AUTH_WINDOW_MS = 10L * 60L * 1000L
         private const val AUTH_MAX_FREE_ATTEMPTS = 5
+        private const val PREF_ANALYTICS_RETENTION_DAYS = "analytics_retention_days"
+        private const val DEFAULT_ANALYTICS_RETENTION_DAYS = 90
+        private const val ANALYTICS_SCRIPT_PATH = "/_cps_m.js"
+        private const val ANALYTICS_COLLECT_PATH = "/_cps_c"
+        private const val MAX_ANALYTICS_QUEUE_SIZE = 2000
+        private const val ANALYTICS_FLUSH_INTERVAL_MS = 10_000L
+        private const val ANALYTICS_MAX_COLLECT_BODY_BYTES = 2048
+        private const val COLLECT_RATE_WINDOW_MS = 60_000L
+        private const val COLLECT_RATE_MAX_PER_MIN = 120
+        private const val PREF_ANALYTICS_LOG_4XX = "analytics_log_4xx"
+        private const val MAX_API_ERRORS_QUEUE_SIZE = 1000
+        private const val API_ERROR_RATE_WINDOW_MS = 60_000L
+        private const val API_ERROR_MAX_PER_BUCKET_PER_MIN = 30
         private val DEFAULT_PERSIST_NAMES = setOf(
             "data", "storage", "uploads", "logs", ".env", ".env.production", ".env.local",
             "appsettings.json", "appsettings.production.json"
@@ -116,6 +134,7 @@ class EmbeddedControlPlaneServer(
             val tail = if (deque.size <= 25) deque.toList() else deque.toList().takeLast(25)
             appNodeLogs[appName] = tail.joinToString("\n")
         }
+        maybeEnqueueRuntimeErrorFromLog(appName, clean)
     }
 
     private data class AuthRateBucket(
@@ -125,6 +144,21 @@ class EmbeddedControlPlaneServer(
     )
 
     private val authRateBuckets = ConcurrentHashMap<String, AuthRateBucket>()
+    private val pendingPageviews = ConcurrentLinkedQueue<EmbeddedDatabaseEngine.AnalyticsPageviewRow>()
+    private val pendingEvents = ConcurrentLinkedQueue<EmbeddedDatabaseEngine.AnalyticsEventRow>()
+    private val pendingApiErrors = ConcurrentLinkedQueue<EmbeddedDatabaseEngine.AnalyticsApiErrorRow>()
+    private val analyticsWorkerStarted = AtomicBoolean(false)
+    private val collectRateBuckets = ConcurrentHashMap<String, Pair<Long, Int>>()
+    private val apiErrorRateBuckets = ConcurrentHashMap<String, Pair<Long, Int>>()
+
+    @Volatile
+    private var analyticsSaltDate: String = ""
+
+    @Volatile
+    private var analyticsDailySalt: String = ""
+
+    @Volatile
+    private var lastAnalyticsPruneDay: String = ""
 
     private val prefs by lazy {
         SecurePrefsManager.getPrefs(context)
@@ -219,10 +253,14 @@ class EmbeddedControlPlaneServer(
         if (appServerSockets.isEmpty()) {
             restoreRunningAppServers()
         }
+
+        // 4. Iniciar recolector asíncrono por lotes para analítica nativa en MariaDB
+        startAnalyticsWorker()
     }
 
     fun stop() {
         isRunning = false
+        runCatching { flushAnalyticsQueueNow() }
         dbEngine.shutdownEngine()
         runCatching { serverSocket?.close() }
         runCatching { gatewaySocket?.close() }
@@ -1721,8 +1759,10 @@ class EmbeddedControlPlaneServer(
         appName: String,
         appPort: Int,
         clientOut: OutputStream,
-        allowPrefixRetry: Boolean = true
+        allowPrefixRetry: Boolean = true,
+        onHtmlServed: (() -> Unit)? = null
     ): Boolean {
+        val startMs = System.currentTimeMillis()
         return try {
             Socket().use { backend ->
                 backend.soTimeout = 60_000
@@ -1746,7 +1786,12 @@ class EmbeddedControlPlaneServer(
                 }
                 bOut.flush()
 
-                val statusLine = readHeaderLine(bIn) ?: return false
+                val statusLine = readHeaderLine(bIn) ?: run {
+                    if (allowPrefixRetry) {
+                        enqueueApiHttpError(appName, method, rawPath, 502, (System.currentTimeMillis() - startMs).toInt(), "Respuesta vacía del backend (puerto :$appPort)")
+                    }
+                    return false
+                }
                 val respHeaders = mutableListOf<String>()
                 var hasCors = false
                 while (true) {
@@ -1783,7 +1828,7 @@ class EmbeddedControlPlaneServer(
                     }
                     val altRawPath = altUri.substringBefore("?")
                     val retried = proxyToLocalNodeServer(
-                        internalNodePort, method, altUri, altRawPath, headerLines, bodyBytes, appName, appPort, clientOut, allowPrefixRetry = false
+                        internalNodePort, method, altUri, altRawPath, headerLines, bodyBytes, appName, appPort, clientOut, allowPrefixRetry = false, onHtmlServed = onHtmlServed
                     )
                     if (retried) return true
 
@@ -1815,8 +1860,16 @@ class EmbeddedControlPlaneServer(
                         clientOut.write(raw404Bytes)
                     }
                     clientOut.flush()
+                    if (isApi4xxLoggingEnabled()) {
+                        val excerpt = String(raw404Bytes, 0, minOf(raw404Bytes.size, 360), Charsets.UTF_8)
+                        enqueueApiHttpError(appName, method, rawPath, 404, (System.currentTimeMillis() - startMs).toInt(), excerpt.ifBlank { "HTTP 404 Not Found" })
+                    }
                     return true
                 }
+
+                val statusCode = parseHttpStatusCode(statusLine)
+                val shouldCaptureError = statusCode >= 500 || (statusCode in 400..499 && isApi4xxLoggingEnabled())
+                val errorExcerptBuf = if (shouldCaptureError) ByteArrayOutputStream(400) else null
 
                 val outHeader = buildString {
                     append(statusLine).append("\r\n")
@@ -1835,12 +1888,48 @@ class EmbeddedControlPlaneServer(
                 while (true) {
                     val r = bIn.read(buf)
                     if (r == -1) break
+                    if (errorExcerptBuf != null && errorExcerptBuf.size() < 400) {
+                        errorExcerptBuf.write(buf, 0, minOf(r, 400 - errorExcerptBuf.size()))
+                    }
                     clientOut.write(buf, 0, r)
                 }
                 clientOut.flush()
+
+                if (shouldCaptureError) {
+                    val excerpt = errorExcerptBuf?.toByteArray()?.let { String(it, Charsets.UTF_8) }.orEmpty()
+                    enqueueApiHttpError(
+                        appName,
+                        method,
+                        rawPath,
+                        statusCode,
+                        (System.currentTimeMillis() - startMs).toInt(),
+                        excerpt.ifBlank { statusLine }
+                    )
+                }
+
+                val isHtmlOk = method.equals("GET", ignoreCase = true) &&
+                    statusCode == 200 &&
+                    respHeaders.any {
+                        val l = it.lowercase()
+                        l.startsWith("content-type:") && l.contains("text/html")
+                    }
+                if (isHtmlOk) {
+                    runCatching { onHtmlServed?.invoke() }
+                }
                 true
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            if (allowPrefixRetry) {
+                val dur = (System.currentTimeMillis() - startMs).toInt()
+                enqueueApiHttpError(
+                    appName,
+                    method,
+                    rawPath,
+                    503,
+                    dur,
+                    "Fallo de conexión/timeout hacia backend (:$appPort): ${e.message ?: e.javaClass.simpleName}"
+                )
+            }
             false
         }
     }
@@ -1866,6 +1955,7 @@ class EmbeddedControlPlaneServer(
             path.startsWith("/api/v1/runtime/") ||
             path.startsWith("/api/v1/system/") ||
             path.startsWith("/api/v1/security/") ||
+            path.startsWith("/api/v1/analytics/") ||
             path == "/api/v1/resources" ||
             path.startsWith("/api/v1/resources/")
     }
@@ -2002,6 +2092,25 @@ class EmbeddedControlPlaneServer(
                 return
             }
 
+            // Endpoints públicos First-Party de analítica integrada (sin cookies, anti ad-blocker)
+            if (rawPath == ANALYTICS_SCRIPT_PATH && method.equals("GET", ignoreCase = true)) {
+                serveAnalyticsTrackerScript(out)
+                runCatching { out.flush() }
+                runCatching { client.shutdownOutput() }
+                return
+            }
+
+            if (rawPath == ANALYTICS_COLLECT_PATH && method.equals("POST", ignoreCase = true)) {
+                val effectiveIp = resolveEffectiveClientIp(remoteIp, headers, isGatewayPort = true)
+                val bodyBytes = if (contentLength > 0L) {
+                    readFixedBytes(input, contentLength.coerceAtMost(ANALYTICS_MAX_COLLECT_BODY_BYTES.toLong()).toInt())
+                } else ByteArray(0)
+                handleAnalyticsCollect(headers, effectiveIp, bodyBytes, out)
+                runCatching { out.flush() }
+                runCatching { client.shutdownOutput() }
+                return
+            }
+
             // Redirigir /_control sin barra final a /_control/ para que las rutas relativas ./api/* funcionen siempre
             if (rawPath == "/_control") {
                 val redir = "HTTP/1.1 302 Found\r\nLocation: /_control/\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2052,13 +2161,27 @@ class EmbeddedControlPlaneServer(
                 val appInfo = projects.optJSONObject(appName)
                 val appPort = appInfo?.optInt("activePort", 3001) ?: 3001
                 val internalNodePort = appPort + 10000
+                val effectiveClientIp = resolveEffectiveClientIp(remoteIp, headers, isGatewayPort = true)
 
                 val bodyBytes = if (contentLength > 0L) {
                     readFixedBytes(input, contentLength.coerceAtMost(30L * 1024L * 1024L).toInt())
                 } else ByteArray(0)
 
                 if (ensureAppNodeServerReady(appName, appPort)) {
-                    val proxied = proxyToLocalNodeServer(internalNodePort, method, fullUri, rawPath, headerLines, bodyBytes, appName, appPort, out)
+                    val proxied = proxyToLocalNodeServer(
+                        internalNodePort,
+                        method,
+                        fullUri,
+                        rawPath,
+                        headerLines,
+                        bodyBytes,
+                        appName,
+                        appPort,
+                        out,
+                        onHtmlServed = {
+                            maybeEnqueueGatewayPageview(appName, appInfo, rawPath, headers, effectiveClientIp)
+                        }
+                    )
                     if (proxied) {
                         runCatching { out.flush() }
                         runCatching { client.shutdownOutput() }
@@ -2071,7 +2194,7 @@ class EmbeddedControlPlaneServer(
                 } else {
                     rawPath
                 }
-                serveDeployedAppFile(appName, appPort, subPath, out)
+                serveDeployedAppFile(appName, appPort, subPath, out, trackHeaders = headers, trackFullPath = rawPath, trackClientIp = effectiveClientIp)
             } else {
                 // Nunca exponer el panel de Control Plane en la raíz / del Gateway cuando no hay app desplegada
                 val notConfiguredHtml = """
@@ -2171,7 +2294,15 @@ class EmbeddedControlPlaneServer(
      * Sirve los archivos reales extraídos del `.ZIP` de la aplicación `appName`
      * o responde a las rutas de estado (`/api/status`, `/status`, `/health`, `/api/health`).
      */
-    private fun serveDeployedAppFile(appName: String, appPort: Int, rawPath: String, out: OutputStream) {
+    private fun serveDeployedAppFile(
+        appName: String,
+        appPort: Int,
+        rawPath: String,
+        out: OutputStream,
+        trackHeaders: Map<String, String>? = null,
+        trackFullPath: String = rawPath,
+        trackClientIp: String = ""
+    ) {
         if (rawPath == "/health" || rawPath == "/api/health" || rawPath == "/status" || rawPath == "/api/status" || rawPath == "/api/v1/status") {
             return sendAppStatusJson(appName, appPort, out)
         }
@@ -2262,10 +2393,15 @@ class EmbeddedControlPlaneServer(
 
         if (targetFile.exists() && targetFile.isFile) {
             val mime = resolveMimeType(targetFile.name)
-            val bytes = if (mime.startsWith("text/html")) {
-                injectCpsApiBridgeIntoHtml(targetFile.readText(Charsets.UTF_8)).toByteArray(Charsets.UTF_8)
+            val isHtml = mime.startsWith("text/html")
+            val bytes = if (isHtml) {
+                injectCpsApiBridgeIntoHtml(targetFile.readText(Charsets.UTF_8), appName).toByteArray(Charsets.UTF_8)
             } else {
                 targetFile.readBytes()
+            }
+            if (isHtml && trackHeaders != null) {
+                val appInfo = loadSavedProjects().optJSONObject(appName)
+                maybeEnqueueGatewayPageview(appName, appInfo, trackFullPath, trackHeaders, trackClientIp)
             }
             val header = buildString {
                 append("HTTP/1.1 200 OK\r\n")
@@ -2298,8 +2434,10 @@ class EmbeddedControlPlaneServer(
      * redirige de forma transparente esas peticiones `fetch` / `XMLHttpRequest` hacia la IP real del celular
      * (en Wi-Fi) o hacia la ruta `/api` del Gateway `:8080` (en el Túnel HTTPS de Cloudflare).
      */
-    private fun injectCpsApiBridgeIntoHtml(rawHtml: String): String {
+    private fun injectCpsApiBridgeIntoHtml(rawHtml: String, appName: String? = null): String {
         val projects = loadSavedProjects()
+        val appInfo = appName?.let { projects.optJSONObject(it) }
+        val analyticsOn = appName != null && isAnalyticsEnabledForApp(appInfo)
         var backendPort = 3001
         var backendRoute = "/api"
         val keys = projects.keys()
@@ -2351,7 +2489,11 @@ class EmbeddedControlPlaneServer(
               }
             })();
             </script>
-        """.trimIndent()
+        """.trimIndent() + if (analyticsOn && appName != null) {
+            "\n<script defer src=\"$ANALYTICS_SCRIPT_PATH\" data-cps-app=\"$appName\"></script>"
+        } else {
+            ""
+        }
 
         return if (rawHtml.contains("<head>", ignoreCase = true)) {
             rawHtml.replaceFirst("<head>", "<head>\n$bridgeScript", ignoreCase = true)
@@ -3179,6 +3321,7 @@ class EmbeddedControlPlaneServer(
                 info.put("watchdogState", appWatchdogState[appName] ?: if (nodeAlive) "running" else "idle")
                 info.put("nodeRuntimeActive", nodeAlive)
                 info.put("missingDependencies", missingArr)
+                info.put("analyticsEnabled", isAnalyticsEnabledForApp(info))
                 activeSlots.put(appName, info)
 
                 val color = info.optString("activeColor", "blue")
@@ -3853,6 +3996,128 @@ class EmbeddedControlPlaneServer(
             )
         }
 
+        // ====================================================================
+        // ANALÍTICA WEB NATIVA (CONSULTA, CONFIGURACIÓN Y PURGA)
+        // ====================================================================
+        if (path == "/api/v1/analytics/summary" && method == "GET") {
+            return try {
+                flushAnalyticsQueueNow()
+                val reqApp = queryParams["app"]?.trim()?.takeIf { it.isNotEmpty() } ?: "all"
+                val reqRange = queryParams["range"]?.trim()?.takeIf { it.isNotEmpty() } ?: "7d"
+                val summary = dbEngine.queryAnalyticsSummary(reqApp, reqRange)
+                summary.put("retentionDays", getAnalyticsRetentionDays())
+                summary.put("log4xxEnabled", isApi4xxLoggingEnabled())
+
+                val projectsObj = loadSavedProjects()
+                val appsMeta = JSONArray()
+                val keys = projectsObj.keys()
+                while (keys.hasNext()) {
+                    val name = keys.next()
+                    val info = projectsObj.optJSONObject(name) ?: continue
+                    appsMeta.put(
+                        JSONObject()
+                            .put("appName", name)
+                            .put("appRole", info.optString("appRole", "frontend"))
+                            .put("routePath", info.optString("routePath", "/"))
+                            .put("analyticsEnabled", isAnalyticsEnabledForApp(info))
+                    )
+                }
+                summary.put("apps", appsMeta)
+                replyJson(200, summary.toString())
+            } catch (e: IllegalArgumentException) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Parámetros inválidos.").toString())
+            } catch (e: Exception) {
+                replyJson(500, JSONObject().put("error", e.message ?: "Error consultando analítica en MariaDB.").toString())
+            }
+        }
+
+        if (path == "/api/v1/analytics/settings" && method == "POST") {
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
+            val rawAppName = json.optString("appName", "").trim()
+            if (rawAppName.isNotEmpty()) {
+                val appName = runCatching { SecurityUtils.requireValidAppName(rawAppName) }.getOrNull()
+                    ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
+                val projectsObj = loadSavedProjects()
+                val appInfo = projectsObj.optJSONObject(appName)
+                    ?: return replyJson(404, JSONObject().put("error", "Aplicación '$appName' no encontrada.").toString())
+                val enabled = json.optBoolean("analyticsEnabled", true)
+                appInfo.put("analyticsEnabled", enabled)
+                projectsObj.put(appName, appInfo)
+                saveProjects(projectsObj)
+            }
+
+            if (json.has("retentionDays")) {
+                val days = json.optInt("retentionDays", DEFAULT_ANALYTICS_RETENTION_DAYS).coerceIn(7, 365)
+                prefs.edit().putInt(PREF_ANALYTICS_RETENTION_DAYS, days).apply()
+            }
+
+            if (json.has("log4xxEnabled")) {
+                val log4xx = json.optBoolean("log4xxEnabled", false)
+                prefs.edit().putBoolean(PREF_ANALYTICS_LOG_4XX, log4xx).apply()
+            }
+
+            return replyJson(
+                200,
+                JSONObject()
+                    .put("status", "success")
+                    .put("retentionDays", getAnalyticsRetentionDays())
+                    .put("log4xxEnabled", isApi4xxLoggingEnabled())
+                    .put("message", "Configuración de analítica guardada.")
+                    .toString()
+            )
+        }
+
+        if (path == "/api/v1/analytics/errors" && method == "GET") {
+            return try {
+                flushAnalyticsQueueNow()
+                val reqApp = queryParams["app"]?.trim()?.takeIf { it.isNotEmpty() } ?: "all"
+                val reqRange = queryParams["range"]?.trim()?.takeIf { it.isNotEmpty() } ?: "7d"
+                val reqLevel = queryParams["level"]?.trim()?.takeIf { it.isNotEmpty() } ?: "all"
+                val result = dbEngine.queryApiErrors(reqApp, reqRange, reqLevel)
+                result.put("log4xxEnabled", isApi4xxLoggingEnabled())
+                replyJson(200, result.toString())
+            } catch (e: IllegalArgumentException) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Parámetros inválidos.").toString())
+            } catch (e: Exception) {
+                replyJson(500, JSONObject().put("error", e.message ?: "Error consultando logs de errores API.").toString())
+            }
+        }
+
+        if (path == "/api/v1/analytics/purge" && method == "POST") {
+            return try {
+                val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
+                val rawApp = json.optString("appName", "").trim().takeIf { it.isNotEmpty() && it != "all" }
+                val olderThanDays = json.optInt("olderThanDays", 0).coerceAtLeast(0)
+                val target = json.optString("target", "all").trim().lowercase().let {
+                    if (it in setOf("all", "traffic", "errors")) it else "all"
+                }
+                if (olderThanDays == 0) {
+                    if (target == "all" || target == "traffic") {
+                        if (rawApp == null) {
+                            pendingPageviews.clear()
+                            pendingEvents.clear()
+                        } else {
+                            pendingPageviews.removeIf { it.appName == rawApp }
+                            pendingEvents.removeIf { it.appName == rawApp }
+                        }
+                    }
+                    if (target == "all" || target == "errors") {
+                        if (rawApp == null) {
+                            pendingApiErrors.clear()
+                        } else {
+                            pendingApiErrors.removeIf { it.appName == rawApp }
+                        }
+                    }
+                }
+                val result = dbEngine.purgeAnalyticsData(rawApp, olderThanDays, target)
+                replyJson(200, result.toString())
+            } catch (e: IllegalArgumentException) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Parámetros inválidos.").toString())
+            } catch (e: Exception) {
+                replyJson(500, JSONObject().put("error", e.message ?: "Error limpiando analítica.").toString())
+            }
+        }
+
         return replyJson(404, JSONObject().put("error", "Endpoint no encontrado: $path").toString())
     }
 
@@ -4243,6 +4508,11 @@ class EmbeddedControlPlaneServer(
                 if (existing?.has(resKey) == true) {
                     slotInfo.put(resKey, existing.optInt(resKey))
                 }
+            }
+            if (existing?.has("analyticsEnabled") == true) {
+                slotInfo.put("analyticsEnabled", existing.optBoolean("analyticsEnabled"))
+            } else {
+                slotInfo.put("analyticsEnabled", appRole == "frontend" || appRole == "fullstack")
             }
 
             val effectiveAppDb = when {
@@ -5863,5 +6133,422 @@ class EmbeddedControlPlaneServer(
             .put("host", hostObj)
             .put("mariadb", mariadbObj)
             .put("apps", appsArr)
+    }
+
+    // ========================================================================
+    // ANALÍTICA WEB INTEGRADA (COLA ASÍNCRONA, COLLECTOR Y PRIVACIDAD)
+    // ========================================================================
+
+    private fun getAnalyticsRetentionDays(): Int {
+        return prefs.getInt(PREF_ANALYTICS_RETENTION_DAYS, DEFAULT_ANALYTICS_RETENTION_DAYS).coerceIn(7, 365)
+    }
+
+    private fun isAnalyticsEnabledForApp(info: JSONObject?): Boolean {
+        if (info == null) return false
+        if (info.has("analyticsEnabled")) {
+            return info.optBoolean("analyticsEnabled", true)
+        }
+        val role = info.optString("appRole", "frontend")
+        return role == "frontend" || role == "fullstack"
+    }
+
+    private fun startAnalyticsWorker() {
+        if (!analyticsWorkerStarted.compareAndSet(false, true)) return
+        thread(name = "CPS-Analytics-Flusher", isDaemon = true) {
+            while (isRunning) {
+                try {
+                    Thread.sleep(ANALYTICS_FLUSH_INTERVAL_MS)
+                    flushAnalyticsQueueNow()
+                    pruneAnalyticsIfNewDay()
+                } catch (_: InterruptedException) {
+                    break
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error en worker de analítica: ${e.message}")
+                }
+            }
+            analyticsWorkerStarted.set(false)
+        }
+    }
+
+    @Synchronized
+    private fun flushAnalyticsQueueNow() {
+        if (pendingPageviews.isEmpty() && pendingEvents.isEmpty() && pendingApiErrors.isEmpty()) return
+        val pvBatch = mutableListOf<EmbeddedDatabaseEngine.AnalyticsPageviewRow>()
+        val evBatch = mutableListOf<EmbeddedDatabaseEngine.AnalyticsEventRow>()
+        val errBatch = mutableListOf<EmbeddedDatabaseEngine.AnalyticsApiErrorRow>()
+        while (pvBatch.size < 100) {
+            val item = pendingPageviews.poll() ?: break
+            pvBatch.add(item)
+        }
+        while (evBatch.size < 100) {
+            val item = pendingEvents.poll() ?: break
+            evBatch.add(item)
+        }
+        while (errBatch.size < 100) {
+            val item = pendingApiErrors.poll() ?: break
+            errBatch.add(item)
+        }
+        if (pvBatch.isEmpty() && evBatch.isEmpty() && errBatch.isEmpty()) return
+        if (dbEngine.isDaemonHealthy()) {
+            dbEngine.insertAnalyticsBatch(pvBatch, evBatch, errBatch)
+        }
+    }
+
+    private fun pruneAnalyticsIfNewDay() {
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        if (today == lastAnalyticsPruneDay) return
+        lastAnalyticsPruneDay = today
+        val days = getAnalyticsRetentionDays()
+        val errorDays = days.coerceAtMost(30)
+        runCatching {
+            if (dbEngine.isDaemonHealthy()) {
+                dbEngine.purgeAnalyticsData(null, days, target = "traffic")
+                dbEngine.purgeAnalyticsData(null, errorDays, target = "errors")
+            }
+        }
+    }
+
+    private fun isApi4xxLoggingEnabled(): Boolean {
+        return prefs.getBoolean(PREF_ANALYTICS_LOG_4XX, false)
+    }
+
+    private fun parseHttpStatusCode(statusLine: String): Int {
+        val parts = statusLine.trim().split(" ")
+        return parts.getOrNull(1)?.toIntOrNull() ?: 200
+    }
+
+    private fun checkApiErrorRateBucket(bucketKey: String): Boolean {
+        val now = System.currentTimeMillis()
+        val current = apiErrorRateBuckets[bucketKey]
+        if (current == null || (now - current.first) > API_ERROR_RATE_WINDOW_MS) {
+            if (apiErrorRateBuckets.size > 500) apiErrorRateBuckets.clear()
+            apiErrorRateBuckets[bucketKey] = now to 1
+            return true
+        }
+        val next = current.second + 1
+        apiErrorRateBuckets[bucketKey] = current.first to next
+        return next <= API_ERROR_MAX_PER_BUCKET_PER_MIN
+    }
+
+    private fun enqueueApiHttpError(
+        appName: String,
+        method: String,
+        rawPath: String,
+        statusCode: Int,
+        durationMs: Int,
+        message: String
+    ) {
+        if (pendingApiErrors.size >= MAX_API_ERRORS_QUEUE_SIZE) return
+        val cleanPath = rawPath.substringBefore("?").ifBlank { "/" }.take(255)
+        val bucketKey = "http|$appName|$statusCode|$cleanPath"
+        if (!checkApiErrorRateBucket(bucketKey)) return
+        pendingApiErrors.offer(
+            EmbeddedDatabaseEngine.AnalyticsApiErrorRow(
+                appName = appName,
+                source = "http",
+                method = method.uppercase().take(12),
+                path = cleanPath,
+                statusCode = statusCode,
+                durationMs = durationMs.coerceAtLeast(0),
+                message = message.replace(Regex("[\\u0000-\\u001F\\u007F]"), " ").trim().take(400),
+                createdAtSec = System.currentTimeMillis() / 1000L
+            )
+        )
+    }
+
+    private fun maybeEnqueueRuntimeErrorFromLog(appName: String, cleanLine: String) {
+        if (pendingApiErrors.size >= MAX_API_ERRORS_QUEUE_SIZE) return
+        val lower = cleanLine.lowercase()
+        val isWatchdogCrash = cleanLine.contains("[CPS-Watchdog]") &&
+            (lower.contains("cayó") || lower.contains("reiniciando") || lower.contains("agotó") || lower.contains("error"))
+        val isRuntimeErr = cleanLine.contains("❌") ||
+            isWatchdogCrash ||
+            lower.contains("unhandled") ||
+            lower.contains("fatal error") ||
+            lower.contains("panic:") ||
+            lower.contains("segmentation fault") ||
+            lower.contains("sigsys") ||
+            lower.contains("eaddrinuse") ||
+            lower.contains("econnrefused") ||
+            lower.contains("cannot find module") ||
+            lower.contains("typeerror:") ||
+            lower.contains("referenceerror:") ||
+            lower.contains("syntaxerror:") ||
+            lower.contains("exception:")
+        if (!isRuntimeErr) return
+
+        val msg = cleanLine.replace(Regex("^\\[\\d{2}:\\d{2}:\\d{2}\\]\\s*"), "").trim()
+        val bucketKey = "rt|$appName|${msg.take(64)}"
+        if (!checkApiErrorRateBucket(bucketKey)) return
+
+        pendingApiErrors.offer(
+            EmbeddedDatabaseEngine.AnalyticsApiErrorRow(
+                appName = appName,
+                source = "runtime",
+                method = "PROC",
+                path = "/runtime",
+                statusCode = 500,
+                durationMs = 0,
+                message = msg.take(400),
+                createdAtSec = System.currentTimeMillis() / 1000L
+            )
+        )
+    }
+
+    private fun computeDailyVisitorHash(ip: String, userAgent: String): String {
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        if (today != analyticsSaltDate || analyticsDailySalt.isEmpty()) {
+            analyticsSaltDate = today
+            analyticsDailySalt = SecurityUtils.toHex(SecurityUtils.randomBytes(16))
+        }
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest("$analyticsDailySalt|$ip|$userAgent".toByteArray(Charsets.UTF_8))
+        return SecurityUtils.toHex(digest)
+    }
+
+    private fun isLikelyBot(ua: String): Boolean {
+        if (ua.isBlank()) return false
+        val l = ua.lowercase()
+        return l.contains("bot") || l.contains("crawler") || l.contains("spider") ||
+            l.contains("curl/") || l.contains("wget/") || l.contains("python-requests") ||
+            l.contains("headless") || l.contains("lighthouse") || l.contains("uptime")
+    }
+
+    private fun isTrackablePagePath(rawPath: String): Boolean {
+        val lower = rawPath.lowercase()
+        if (lower == ANALYTICS_SCRIPT_PATH || lower == ANALYTICS_COLLECT_PATH) return false
+        if (lower == "/health" || lower == "/api/status" || lower == "/api/health" || lower == "/favicon.ico") return false
+        val lastSeg = lower.substringAfterLast('/')
+        if (lastSeg.contains('.')) {
+            val ext = lastSeg.substringAfterLast('.')
+            if (ext !in setOf("html", "htm", "php", "aspx")) return false
+        }
+        return true
+    }
+
+    private fun parseDeviceAndBrowser(ua: String): Pair<String, String> {
+        val l = ua.lowercase()
+        val device = when {
+            l.contains("ipad") || l.contains("tablet") -> "tablet"
+            l.contains("mobile") || l.contains("android") || l.contains("iphone") -> "mobile"
+            else -> "desktop"
+        }
+        val browser = when {
+            l.contains("edg/") -> "Edge"
+            l.contains("opr/") || l.contains("opera") -> "Opera"
+            l.contains("chrome") || l.contains("crios") -> "Chrome"
+            l.contains("firefox") || l.contains("fxios") -> "Firefox"
+            l.contains("safari") -> "Safari"
+            else -> "Otro"
+        }
+        return device to browser
+    }
+
+    private fun extractReferrerHost(referer: String?, currentHost: String?): String {
+        if (referer.isNullOrBlank()) return ""
+        return runCatching {
+            val refHost = URL(referer.trim()).host.lowercase()
+            val curHost = currentHost?.substringBefore(':')?.lowercase().orEmpty()
+            if (refHost.isEmpty() || refHost == curHost) "" else refHost
+        }.getOrDefault("")
+    }
+
+    private fun maybeEnqueueGatewayPageview(
+        appName: String,
+        appInfo: JSONObject?,
+        rawPath: String,
+        headers: Map<String, String>,
+        effectiveIp: String
+    ) {
+        if (!isAnalyticsEnabledForApp(appInfo)) return
+        if (!isTrackablePagePath(rawPath)) return
+        val ua = headers["user-agent"] ?: ""
+        if (isLikelyBot(ua)) return
+        if (pendingPageviews.size >= MAX_ANALYTICS_QUEUE_SIZE) return
+
+        val (device, browser) = parseDeviceAndBrowser(ua)
+        val country = headers["cf-ipcountry"]?.trim()?.uppercase()?.take(8).orEmpty()
+        val refHost = extractReferrerHost(headers["referer"], headers["host"])
+        val vHash = computeDailyVisitorHash(effectiveIp, ua)
+
+        pendingPageviews.offer(
+            EmbeddedDatabaseEngine.AnalyticsPageviewRow(
+                appName = appName,
+                path = rawPath.ifBlank { "/" }.take(255),
+                referrer = refHost,
+                country = country,
+                device = device,
+                browser = browser,
+                visitorHash = vHash,
+                createdAtSec = System.currentTimeMillis() / 1000L
+            )
+        )
+    }
+
+    private fun checkCollectRateLimit(ip: String): Boolean {
+        val now = System.currentTimeMillis()
+        val key = ip.ifBlank { "unknown" }
+        val current = collectRateBuckets[key]
+        if (current == null || (now - current.first) > COLLECT_RATE_WINDOW_MS) {
+            if (collectRateBuckets.size > 1000) collectRateBuckets.clear()
+            collectRateBuckets[key] = now to 1
+            return true
+        }
+        val nextCount = current.second + 1
+        collectRateBuckets[key] = current.first to nextCount
+        return nextCount <= COLLECT_RATE_MAX_PER_MIN
+    }
+
+    private fun serveAnalyticsTrackerScript(out: OutputStream) {
+        val script = """
+            (function(){
+              if(window.__CPS_TRACKER_INIT__)return;
+              window.__CPS_TRACKER_INIT__=true;
+              var cur=document.currentScript;
+              var appName=(cur&&cur.getAttribute('data-cps-app'))||window.__CPS_APP_NAME__||'';
+              var lastPath=window.location.pathname;
+              function send(payload){
+                try{
+                  if(appName&&!payload.app)payload.app=appName;
+                  var body=JSON.stringify(payload);
+                  if(navigator.sendBeacon){
+                    var blob=new Blob([body],{type:'application/json'});
+                    if(navigator.sendBeacon('$ANALYTICS_COLLECT_PATH',blob))return;
+                  }
+                  if(window.fetch){
+                    fetch('$ANALYTICS_COLLECT_PATH',{method:'POST',headers:{'Content-Type':'application/json'},body:body,keepalive:true}).catch(function(){});
+                  }
+                }catch(_e){}
+              }
+              window.CPS_TRACK=function(name,meta){
+                if(!name)return;
+                send({type:'event',name:String(name).slice(0,80),path:window.location.pathname,meta:meta||{}});
+              };
+              function onRoute(){
+                var p=window.location.pathname;
+                if(p===lastPath)return;
+                lastPath=p;
+                send({type:'pageview',path:p,referrer:document.referrer||''});
+              }
+              if(window.history&&window.history.pushState){
+                var origPush=window.history.pushState;
+                window.history.pushState=function(){
+                  var r=origPush.apply(this,arguments);
+                  onRoute();
+                  return r;
+                };
+              }
+              window.addEventListener('popstate',onRoute);
+              document.addEventListener('click',function(ev){
+                var el=ev.target&&ev.target.closest?ev.target.closest('[data-cps-event],[data-umami-event]'):null;
+                if(!el)return;
+                var evName=el.getAttribute('data-cps-event')||el.getAttribute('data-umami-event');
+                if(!evName)return;
+                var meta={};
+                var attrs=el.attributes;
+                for(var i=0;i<attrs.length;i++){
+                  var a=attrs[i];
+                  if(a.name.indexOf('data-cps-event-')===0){
+                    meta[a.name.slice(15)]=a.value;
+                  }else if(a.name.indexOf('data-umami-event-')===0){
+                    meta[a.name.slice(17)]=a.value;
+                  }
+                }
+                window.CPS_TRACK(evName,meta);
+              },true);
+            })();
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val hdr = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: application/javascript; charset=utf-8\r\n")
+            append("Content-Length: ${script.size}\r\n")
+            append("Cache-Control: public, max-age=3600\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(hdr.toByteArray(Charsets.UTF_8))
+        out.write(script)
+    }
+
+    private fun handleAnalyticsCollect(
+        headers: Map<String, String>,
+        effectiveIp: String,
+        bodyBytes: ByteArray,
+        out: OutputStream
+    ) {
+        if (!checkCollectRateLimit(effectiveIp)) {
+            out.write("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
+            return
+        }
+        val ua = headers["user-agent"] ?: ""
+        if (!isLikelyBot(ua) && bodyBytes.isNotEmpty()) {
+            runCatching {
+                val json = JSONObject(String(bodyBytes, Charsets.UTF_8))
+                val type = json.optString("type", "event").lowercase()
+                val reqPath = json.optString("path", "/").trim().ifEmpty { "/" }.take(255)
+                val projects = loadSavedProjects()
+
+                val explicitApp = json.optString("app", "").trim()
+                val resolvedApp = when {
+                    explicitApp.isNotEmpty() && SecurityUtils.isValidAppName(explicitApp) && projects.has(explicitApp) -> explicitApp
+                    else -> {
+                        val refPath = runCatching {
+                            val ref = headers["referer"]
+                            if (!ref.isNullOrBlank()) URL(ref).path.ifEmpty { "/" } else reqPath
+                        }.getOrDefault(reqPath)
+                        findMatchingAppForPath(projects, refPath)?.first
+                            ?: findMatchingAppForPath(projects, "/")?.first
+                    }
+                }
+
+                if (resolvedApp != null) {
+                    val appInfo = projects.optJSONObject(resolvedApp)
+                    if (isAnalyticsEnabledForApp(appInfo)) {
+                        val vHash = computeDailyVisitorHash(effectiveIp, ua)
+                        val nowSec = System.currentTimeMillis() / 1000L
+                        if (type == "pageview") {
+                            if (isTrackablePagePath(reqPath) && pendingPageviews.size < MAX_ANALYTICS_QUEUE_SIZE) {
+                                val (device, browser) = parseDeviceAndBrowser(ua)
+                                val country = headers["cf-ipcountry"]?.trim()?.uppercase()?.take(8).orEmpty()
+                                val refHost = extractReferrerHost(
+                                    json.optString("referrer", "").ifBlank { headers["referer"] },
+                                    headers["host"]
+                                )
+                                pendingPageviews.offer(
+                                    EmbeddedDatabaseEngine.AnalyticsPageviewRow(
+                                        appName = resolvedApp,
+                                        path = reqPath,
+                                        referrer = refHost,
+                                        country = country,
+                                        device = device,
+                                        browser = browser,
+                                        visitorHash = vHash,
+                                        createdAtSec = nowSec
+                                    )
+                                )
+                            }
+                        } else if (type == "event") {
+                            val evName = json.optString("name", "").trim().take(80)
+                            if (evName.isNotEmpty() && pendingEvents.size < MAX_ANALYTICS_QUEUE_SIZE) {
+                                val metaObj = json.optJSONObject("meta") ?: JSONObject()
+                                pendingEvents.offer(
+                                    EmbeddedDatabaseEngine.AnalyticsEventRow(
+                                        appName = resolvedApp,
+                                        eventName = evName,
+                                        path = reqPath,
+                                        metaJson = metaObj.toString().take(512),
+                                        visitorHash = vHash,
+                                        createdAtSec = nowSec
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        out.write("HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.UTF_8))
     }
 }

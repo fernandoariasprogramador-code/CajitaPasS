@@ -556,10 +556,12 @@ function syncAllData() {
   fetchExpertConfig();
   fetchResourcesSnapshot();
   fetchSystemInfoAndSecurity();
+  fetchAnalyticsSummary();
+  fetchApiErrors();
   updateResourcesPollTimer();
 }
 
-// Cambio de pestañas (Mis Apps vs Mis Bases de Datos vs Red vs Recursos)
+// Cambio de pestañas (Mis Apps vs Mis Bases de Datos vs Red vs Recursos vs Analítica)
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
@@ -568,6 +570,9 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
     document.getElementById(btn.dataset.tab).classList.add('active');
     if (btn.dataset.tab === 'tab-resources') {
       fetchResourcesSnapshot();
+    } else if (btn.dataset.tab === 'tab-analytics') {
+      fetchAnalyticsSummary();
+      fetchApiErrors();
     }
     updateResourcesPollTimer();
   });
@@ -1242,6 +1247,14 @@ async function loadProjects() {
           </button>
           <button
             type="button"
+            class="btn btn-secondary btn-small btn-open-analytics"
+            data-app="${escApp}"
+            title="Ver visitas, clics y configuración de analítica para esta app"
+          >
+            📈 Analítica
+          </button>
+          <button
+            type="button"
             class="btn btn-secondary btn-small btn-select-app"
             data-app="${escApp}"
             data-role="${escapeResHtml(role)}"
@@ -1305,6 +1318,10 @@ async function loadProjects() {
 
     appsListContainer.querySelectorAll('.btn-open-resources').forEach((btn) => {
       btn.addEventListener('click', () => openAppResourcesModal(btn.dataset.app));
+    });
+
+    appsListContainer.querySelectorAll('.btn-open-analytics').forEach((btn) => {
+      btn.addEventListener('click', () => openAnalyticsForApp(btn.dataset.app));
     });
 
     appsListContainer.querySelectorAll('.btn-change-db').forEach((btn) => {
@@ -3665,5 +3682,428 @@ if (btnImportSystemBackup && systemBackupFileInput) {
       systemBackupFileInput.value = '';
       btnImportSystemBackup.disabled = false;
     }
+  });
+}
+
+// ============================================================================
+// PESTAÑA 5: ANALÍTICA WEB NATIVA (SIN COOKIES · MARIADB)
+// ============================================================================
+
+const analyticsAppSelect = document.getElementById('analyticsAppSelect');
+const analyticsRangeSelect = document.getElementById('analyticsRangeSelect');
+const btnRefreshAnalytics = document.getElementById('btnRefreshAnalytics');
+const analyticsAppToggleCheck = document.getElementById('analyticsAppToggleCheck');
+const analyticsAppToggleLabel = document.getElementById('analyticsAppToggleLabel');
+const analyticsAppToggleHint = document.getElementById('analyticsAppToggleHint');
+const analyticsRetentionSelect = document.getElementById('analyticsRetentionSelect');
+const btnPurgeAnalytics = document.getElementById('btnPurgeAnalytics');
+const kpiAnalyticsViews = document.getElementById('kpiAnalyticsViews');
+const kpiAnalyticsUniques = document.getElementById('kpiAnalyticsUniques');
+const kpiAnalyticsEvents = document.getElementById('kpiAnalyticsEvents');
+const kpiAnalyticsRate = document.getElementById('kpiAnalyticsRate');
+const analyticsChartContainer = document.getElementById('analyticsChartContainer');
+const analyticsTopPages = document.getElementById('analyticsTopPages');
+const analyticsTopEvents = document.getElementById('analyticsTopEvents');
+const analyticsTopReferrers = document.getElementById('analyticsTopReferrers');
+const analyticsDevicesCountries = document.getElementById('analyticsDevicesCountries');
+const analyticsRecentEvents = document.getElementById('analyticsRecentEvents');
+const btnCopyAnalyticsSnippet = document.getElementById('btnCopyAnalyticsSnippet');
+
+let lastAnalyticsAppsMeta = [];
+
+function openAnalyticsForApp(appName) {
+  if (analyticsAppSelect && appName) {
+    let found = false;
+    for (const opt of analyticsAppSelect.options) {
+      if (opt.value === appName) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      const opt = document.createElement('option');
+      opt.value = appName;
+      opt.textContent = appName;
+      analyticsAppSelect.appendChild(opt);
+    }
+    analyticsAppSelect.value = appName;
+  }
+  const tabBtn = document.querySelector('[data-tab="tab-analytics"]');
+  if (tabBtn) tabBtn.click();
+}
+
+function syncAnalyticsAppSelect(appsMeta) {
+  if (!analyticsAppSelect) return;
+  lastAnalyticsAppsMeta = Array.isArray(appsMeta) ? appsMeta : [];
+  const prev = analyticsAppSelect.value || 'all';
+  analyticsAppSelect.innerHTML = '<option value="all">🌐 Todas las apps</option>';
+  for (const item of lastAnalyticsAppsMeta) {
+    const opt = document.createElement('option');
+    opt.value = item.appName;
+    opt.textContent = `${item.appName} (${item.appRole || 'frontend'})${item.analyticsEnabled ? '' : ' · pausada'}`;
+    analyticsAppSelect.appendChild(opt);
+  }
+  const exists = Array.from(analyticsAppSelect.options).some((o) => o.value === prev);
+  analyticsAppSelect.value = exists ? prev : 'all';
+  updateAnalyticsAppToggleState();
+}
+
+function updateAnalyticsAppToggleState() {
+  if (!analyticsAppToggleCheck || !analyticsAppSelect) return;
+  const selected = analyticsAppSelect.value || 'all';
+  if (selected === 'all') {
+    analyticsAppToggleCheck.disabled = true;
+    analyticsAppToggleCheck.checked = true;
+    if (analyticsAppToggleLabel) analyticsAppToggleLabel.textContent = 'Vista global (todas las apps)';
+    if (analyticsAppToggleHint) analyticsAppToggleHint.textContent = 'Elegí una app específica para activar o pausar su rastreo.';
+    return;
+  }
+  const meta = lastAnalyticsAppsMeta.find((a) => a.appName === selected);
+  analyticsAppToggleCheck.disabled = false;
+  analyticsAppToggleCheck.checked = meta ? Boolean(meta.analyticsEnabled) : true;
+  if (analyticsAppToggleLabel) analyticsAppToggleLabel.textContent = `Analítica activa en "${selected}"`;
+  if (analyticsAppToggleHint) {
+    analyticsAppToggleHint.textContent = analyticsAppToggleCheck.checked
+      ? 'Registrando visitas en Gateway y eventos de clic.'
+      : 'Pausada manualmente para esta app (no registra nuevos datos).';
+  }
+}
+
+function renderAnalyticsBarList(container, items, labelKey, countKey, subKey, emptyText, accentColor) {
+  if (!container) return;
+  if (!Array.isArray(items) || items.length === 0) {
+    container.innerHTML = `<div style="color:var(--text-muted);font-size:0.84rem;padding:0.4rem 0;">${escapeResHtml(emptyText)}</div>`;
+    return;
+  }
+  const maxVal = Math.max(1, ...items.map((x) => Number(x[countKey] || 0)));
+  container.innerHTML = items
+    .map((item) => {
+      const lbl = escapeResHtml(String(item[labelKey] || '-'));
+      const count = Number(item[countKey] || 0);
+      const pct = Math.max(4, Math.round((count / maxVal) * 100));
+      const subText = subKey && item[subKey] !== undefined ? ` · ${Number(item[subKey])} únicos` : '';
+      return `
+        <div style="margin-bottom:0.55rem;">
+          <div style="display:flex;justify-content:space-between;gap:0.5rem;font-size:0.84rem;margin-bottom:0.2rem;">
+            <span style="color:var(--text-main);font-family:monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${lbl}">${lbl}</span>
+            <span style="color:${accentColor};font-weight:700;white-space:nowrap;">${count}${subText}</span>
+          </div>
+          <div style="height:6px;background:var(--bg-input);border-radius:999px;overflow:hidden;">
+            <div style="height:100%;width:${pct}%;background:${accentColor};border-radius:999px;"></div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderAnalyticsChartSvg(series) {
+  if (!analyticsChartContainer) return;
+  if (!Array.isArray(series) || series.length === 0) {
+    analyticsChartContainer.innerHTML =
+      '<div style="color:var(--text-muted);font-size:0.86rem;padding:2.2rem 0;text-align:center;">Todavía no hay tráfico registrado en este período. Abrí tu app desde el Gateway (:8080) o el túnel Cloudflare para ver datos en vivo.</div>';
+    return;
+  }
+
+  const w = 680;
+  const h = 190;
+  const padL = 36;
+  const padR = 14;
+  const padT = 16;
+  const padB = 34;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const maxY = Math.max(1, ...series.map((s) => Math.max(Number(s.pageviews || 0), Number(s.events || 0))));
+  const slotW = plotW / series.length;
+  const barW = Math.max(4, Math.min(22, slotW * 0.36));
+
+  let barsSvg = '';
+  let labelsSvg = '';
+  const step = Math.max(1, Math.ceil(series.length / 7));
+
+  series.forEach((pt, idx) => {
+    const pv = Number(pt.pageviews || 0);
+    const ev = Number(pt.events || 0);
+    const xCenter = padL + idx * slotW + slotW / 2;
+    const pvH = Math.round((pv / maxY) * plotH);
+    const evH = Math.round((ev / maxY) * plotH);
+    const bucketLbl = escapeResHtml(String(pt.bucket || '').slice(-5));
+
+    barsSvg += `<rect x="${(xCenter - barW - 1).toFixed(1)}" y="${padT + plotH - pvH}" width="${barW.toFixed(1)}" height="${pvH}" rx="2" fill="#00e5a3"><title>${escapeResHtml(pt.bucket)}: ${pv} visitas</title></rect>`;
+    barsSvg += `<rect x="${(xCenter + 1).toFixed(1)}" y="${padT + plotH - evH}" width="${barW.toFixed(1)}" height="${evH}" rx="2" fill="#ffb300"><title>${escapeResHtml(pt.bucket)}: ${ev} clics</title></rect>`;
+
+    if (idx % step === 0 || idx === series.length - 1) {
+      labelsSvg += `<text x="${xCenter.toFixed(1)}" y="${h - 10}" text-anchor="middle" fill="#8ea4bc" font-size="10">${bucketLbl}</text>`;
+    }
+  });
+
+  analyticsChartContainer.innerHTML = `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;max-height:220px;display:block;">
+      <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="#223244" stroke-width="1" />
+      <line x1="${padL}" y1="${padT + plotH}" x2="${w - padR}" y2="${padT + plotH}" stroke="#223244" stroke-width="1" />
+      <text x="${padL - 6}" y="${padT + 8}" text-anchor="end" fill="#8ea4bc" font-size="10">${maxY}</text>
+      <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#8ea4bc" font-size="10">0</text>
+      ${barsSvg}
+      ${labelsSvg}
+    </svg>
+  `;
+}
+
+async function fetchAnalyticsSummary() {
+  if (!analyticsChartContainer) return;
+  const app = analyticsAppSelect ? analyticsAppSelect.value || 'all' : 'all';
+  const range = analyticsRangeSelect ? analyticsRangeSelect.value || '7d' : '7d';
+
+  try {
+    const res = await fetch(
+      `./api/v1/analytics/summary?app=${encodeURIComponent(app)}&range=${encodeURIComponent(range)}`,
+      { headers: authHeaders() }
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.apps)) {
+      syncAnalyticsAppSelect(data.apps);
+    }
+    if (analyticsRetentionSelect && data.retentionDays) {
+      analyticsRetentionSelect.value = String(data.retentionDays);
+    }
+
+    const totals = data.totals || {};
+    if (kpiAnalyticsViews) kpiAnalyticsViews.textContent = String(totals.pageviews ?? 0);
+    if (kpiAnalyticsUniques) kpiAnalyticsUniques.textContent = String(totals.uniqueVisitors ?? 0);
+    if (kpiAnalyticsEvents) kpiAnalyticsEvents.textContent = String(totals.events ?? 0);
+    if (kpiAnalyticsRate) kpiAnalyticsRate.textContent = `${totals.eventRate ?? 0}%`;
+
+    renderAnalyticsChartSvg(data.series || []);
+    renderAnalyticsBarList(analyticsTopPages, data.topPages || [], 'path', 'views', 'uniques', 'Sin páginas vistas todavía.', '#00e5a3');
+    renderAnalyticsBarList(analyticsTopEvents, data.topEvents || [], 'eventName', 'clicks', 'uniques', 'Sin clics registrados todavía.', '#ffb300');
+    renderAnalyticsBarList(analyticsTopReferrers, data.topReferrers || [], 'referrer', 'views', null, 'Sin referrers registrados.', '#52a9ff');
+
+    if (analyticsDevicesCountries) {
+      const devs = Array.isArray(data.devices) ? data.devices : [];
+      const ctrs = Array.isArray(data.countries) ? data.countries : [];
+      if (devs.length === 0 && ctrs.length === 0) {
+        analyticsDevicesCountries.innerHTML = '<div style="color:var(--text-muted);font-size:0.84rem;">Sin datos todavía.</div>';
+      } else {
+        const devHtml = devs
+          .map((d) => `<span style="background:var(--bg-input);border:1px solid var(--border);padding:0.2rem 0.55rem;border-radius:8px;font-size:0.8rem;">${escapeResHtml(d.label)}: <strong style="color:var(--accent-mint);">${Number(d.views || 0)}</strong></span>`)
+          .join(' ');
+        const ctrHtml = ctrs
+          .map((c) => `<span style="background:var(--bg-input);border:1px solid var(--border);padding:0.2rem 0.55rem;border-radius:8px;font-size:0.8rem;">${escapeResHtml(c.label)}: <strong style="color:#52a9ff;">${Number(c.views || 0)}</strong></span>`)
+          .join(' ');
+        analyticsDevicesCountries.innerHTML = `
+          <div style="margin-bottom:0.65rem;"><strong style="font-size:0.8rem;color:var(--text-muted);display:block;margin-bottom:0.35rem;">Dispositivos:</strong><div style="display:flex;gap:0.4rem;flex-wrap:wrap;">${devHtml || '-'}</div></div>
+          <div><strong style="font-size:0.8rem;color:var(--text-muted);display:block;margin-bottom:0.35rem;">Países:</strong><div style="display:flex;gap:0.4rem;flex-wrap:wrap;">${ctrHtml || '-'}</div></div>
+        `;
+      }
+    }
+
+    if (analyticsRecentEvents) {
+      const rec = Array.isArray(data.recentEvents) ? data.recentEvents : [];
+      if (rec.length === 0) {
+        analyticsRecentEvents.innerHTML = '<div style="color:var(--text-muted);font-size:0.84rem;">Sin clics ni eventos recientes.</div>';
+      } else {
+        analyticsRecentEvents.innerHTML = rec
+          .map((ev) => `
+            <div style="padding:0.45rem 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">
+              <div>
+                <strong style="color:#ffd54f;">${escapeResHtml(ev.eventName)}</strong>
+                <span style="color:var(--text-muted);font-size:0.78rem;"> en <code>${escapeResHtml(ev.appName)}</code> · <code>${escapeResHtml(ev.path)}</code></span>
+              </div>
+              <span style="color:var(--text-muted);font-size:0.76rem;font-family:monospace;">${escapeResHtml(ev.createdAt)}</span>
+            </div>
+          `)
+          .join('');
+      }
+    }
+  } catch (_e) {}
+}
+
+if (analyticsAppSelect) {
+  analyticsAppSelect.addEventListener('change', () => {
+    updateAnalyticsAppToggleState();
+    fetchAnalyticsSummary();
+    fetchApiErrors();
+  });
+}
+
+if (analyticsRangeSelect) {
+  analyticsRangeSelect.addEventListener('change', () => {
+    fetchAnalyticsSummary();
+    fetchApiErrors();
+  });
+}
+
+if (btnRefreshAnalytics) {
+  btnRefreshAnalytics.addEventListener('click', () => {
+    fetchAnalyticsSummary();
+    fetchApiErrors();
+  });
+}
+
+if (analyticsAppToggleCheck) {
+  analyticsAppToggleCheck.addEventListener('change', async () => {
+    const appName = analyticsAppSelect ? analyticsAppSelect.value : 'all';
+    if (!appName || appName === 'all') return;
+    const enabled = Boolean(analyticsAppToggleCheck.checked);
+    try {
+      const res = await fetch('./api/v1/analytics/settings', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appName, analyticsEnabled: enabled })
+      });
+      if (res.ok) {
+        fetchAnalyticsSummary();
+        loadProjects();
+      }
+    } catch (_e) {}
+  });
+}
+
+if (analyticsRetentionSelect) {
+  analyticsRetentionSelect.addEventListener('change', async () => {
+    const days = Number(analyticsRetentionSelect.value || 90);
+    try {
+      await fetch('./api/v1/analytics/settings', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ retentionDays: days })
+      });
+    } catch (_e) {}
+  });
+}
+
+if (btnPurgeAnalytics) {
+  btnPurgeAnalytics.addEventListener('click', async () => {
+    const appName = analyticsAppSelect ? analyticsAppSelect.value : 'all';
+    const label = appName === 'all' ? 'TODAS las apps' : `la app "${appName}"`;
+    if (!confirm(`¿Seguro que querés vaciar el historial de analítica de ${label}? Esta acción no afecta a tus bases de datos de apps.`)) {
+      return;
+    }
+    try {
+      const res = await fetch('./api/v1/analytics/purge', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appName, olderThanDays: 0 })
+      });
+      if (res.ok) {
+        fetchAnalyticsSummary();
+      }
+    } catch (_e) {}
+  });
+}
+
+if (btnCopyAnalyticsSnippet) {
+  btnCopyAnalyticsSnippet.addEventListener('click', async () => {
+    const snippet = `<button data-cps-event="clic-comprar" data-cps-event-plan="pro">\n  Comprar\n</button>\n\n<!-- En apps Fullstack (.NET / Node SSR), incluí en tu layout: -->\n<script defer src="/_cps_m.js"></script>`;
+    const ok = await copyTextToClipboard(snippet);
+    btnCopyAnalyticsSnippet.textContent = ok ? '✅ ¡Ejemplo copiado!' : '⚠️ Error al copiar';
+    setTimeout(() => {
+      btnCopyAnalyticsSnippet.textContent = '📋 Copiar Ejemplo';
+    }, 2000);
+  });
+}
+
+// Logs de Errores de APIs (5xx por defecto + 4xx opcional + Runtime)
+const analyticsLog4xxCheck = document.getElementById('analyticsLog4xxCheck');
+const analyticsErrorLevelSelect = document.getElementById('analyticsErrorLevelSelect');
+const btnPurgeApiErrors = document.getElementById('btnPurgeApiErrors');
+const errCount5xx = document.getElementById('errCount5xx');
+const errCount4xx = document.getElementById('errCount4xx');
+const errCountRuntime = document.getElementById('errCountRuntime');
+const analyticsApiErrorsList = document.getElementById('analyticsApiErrorsList');
+
+async function fetchApiErrors() {
+  if (!analyticsApiErrorsList) return;
+  const app = analyticsAppSelect ? analyticsAppSelect.value || 'all' : 'all';
+  const range = analyticsRangeSelect ? analyticsRangeSelect.value || '7d' : '7d';
+  const level = analyticsErrorLevelSelect ? analyticsErrorLevelSelect.value || 'all' : 'all';
+
+  try {
+    const res = await fetch(
+      `./api/v1/analytics/errors?app=${encodeURIComponent(app)}&range=${encodeURIComponent(range)}&level=${encodeURIComponent(level)}`,
+      { headers: authHeaders() }
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+
+    if (analyticsLog4xxCheck && data.log4xxEnabled !== undefined) {
+      analyticsLog4xxCheck.checked = Boolean(data.log4xxEnabled);
+    }
+    const totals = data.totals || {};
+    if (errCount5xx) errCount5xx.textContent = String(totals.count5xx ?? 0);
+    if (errCount4xx) errCount4xx.textContent = String(totals.count4xx ?? 0);
+    if (errCountRuntime) errCountRuntime.textContent = String(totals.countRuntime ?? 0);
+
+    const rows = Array.isArray(data.errors) ? data.errors : [];
+    if (rows.length === 0) {
+      analyticsApiErrorsList.innerHTML =
+        '<div style="color:var(--text-muted);padding:0.6rem 0;">✅ Sin errores registrados para los filtros seleccionados.</div>';
+      return;
+    }
+
+    analyticsApiErrorsList.innerHTML = rows
+      .map((item) => {
+        const isRuntime = item.source === 'runtime';
+        const code = Number(item.statusCode || 500);
+        const badgeStyle = isRuntime
+          ? 'background:rgba(168,85,247,0.2);color:#d8b4fe;border:1px solid rgba(168,85,247,0.45);'
+          : code >= 500
+          ? 'background:rgba(255,82,82,0.2);color:#ff8a80;border:1px solid rgba(255,82,82,0.45);'
+          : 'background:rgba(255,179,0,0.2);color:#ffd54f;border:1px solid rgba(255,179,0,0.45);';
+        const badgeText = isRuntime ? 'RUNTIME' : String(code);
+        const durText = !isRuntime && Number(item.durationMs || 0) > 0 ? ` · ${Number(item.durationMs)} ms` : '';
+        return `
+          <div style="padding:0.6rem 0.7rem;margin-bottom:0.45rem;background:var(--bg-input);border:1px solid var(--border);border-radius:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;margin-bottom:0.25rem;">
+              <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
+                <span style="${badgeStyle}padding:0.1rem 0.45rem;border-radius:6px;font-size:0.75rem;font-weight:800;font-family:monospace;">${badgeText}</span>
+                <strong style="color:var(--accent-mint);font-family:monospace;">${escapeResHtml(item.appName)}</strong>
+                <code style="color:var(--text-main);font-size:0.8rem;">${escapeResHtml(item.method)} ${escapeResHtml(item.path)}</code>
+                <span style="color:var(--text-muted);font-size:0.76rem;">${durText}</span>
+              </div>
+              <span style="color:var(--text-muted);font-size:0.75rem;font-family:monospace;">${escapeResHtml(item.createdAt)}</span>
+            </div>
+            <div style="color:#d6e2ef;font-family:monospace;font-size:0.78rem;word-break:break-word;">${escapeResHtml(item.message || '-')}</div>
+          </div>
+        `;
+      })
+      .join('');
+  } catch (_e) {}
+}
+
+if (analyticsLog4xxCheck) {
+  analyticsLog4xxCheck.addEventListener('change', async () => {
+    const log4xxEnabled = Boolean(analyticsLog4xxCheck.checked);
+    try {
+      await fetch('./api/v1/analytics/settings', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ log4xxEnabled })
+      });
+      fetchApiErrors();
+    } catch (_e) {}
+  });
+}
+
+if (analyticsErrorLevelSelect) {
+  analyticsErrorLevelSelect.addEventListener('change', fetchApiErrors);
+}
+
+if (btnPurgeApiErrors) {
+  btnPurgeApiErrors.addEventListener('click', async () => {
+    const appName = analyticsAppSelect ? analyticsAppSelect.value : 'all';
+    const label = appName === 'all' ? 'TODAS las apps' : `la app "${appName}"`;
+    if (!confirm(`¿Vaciar el historial de errores de API de ${label}?`)) return;
+    try {
+      const res = await fetch('./api/v1/analytics/purge', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appName, olderThanDays: 0, target: 'errors' })
+      });
+      if (res.ok) {
+        fetchApiErrors();
+      }
+    } catch (_e) {}
   });
 }
