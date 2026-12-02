@@ -50,7 +50,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
     }
 
     private val prefs by lazy {
-        context.getSharedPreferences("cps_admin_prefs", Context.MODE_PRIVATE)
+        SecurePrefsManager.getPrefs(context)
     }
 
     private val mariadbRootDir by lazy {
@@ -227,8 +227,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
                         val entry = entries.nextElement()
                         val cleanName = entry.name.replace('\\', '/').trimStart('/')
                         if (cleanName.isEmpty()) continue
-                        val outFile = File(dotnetRootDir, cleanName)
-                        if (!outFile.canonicalPath.startsWith(dotnetRootDir.canonicalPath)) continue
+                        val outFile = SecurityUtils.safeResolveWithin(dotnetRootDir, cleanName) ?: continue
                         if (entry.isDirectory) {
                             outFile.mkdirs()
                         } else {
@@ -369,10 +368,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
                     if (cleanName.isEmpty() || (preserveExistingData && cleanName.startsWith("data/"))) {
                         continue
                     }
-                    val outFile = File(mariadbRootDir, cleanName)
-                    if (!outFile.canonicalPath.startsWith(mariadbRootDir.canonicalPath)) {
-                        continue
-                    }
+                    val outFile = SecurityUtils.safeResolveWithin(mariadbRootDir, cleanName) ?: continue
                     if (entry.isDirectory) {
                         outFile.mkdirs()
                     } else {
@@ -623,15 +619,15 @@ class EmbeddedDatabaseEngine(private val context: Context) {
             INTERNAL_MARIADB_PORT.toString(),
             "-u",
             "root",
-            "-p$DEFAULT_DB_PASS",
             "--default-character-set=utf8mb4",
             "--batch",
             "--raw"
         )
 
         if (!database.isNullOrBlank()) {
+            val safeDb = SecurityUtils.requireValidSqlIdentifier(database, "base de datos")
             args.add("-D")
-            args.add(database.trim())
+            args.add(safeDb)
         }
 
         args.add("-e")
@@ -642,6 +638,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         env["HOME"] = mariadbRootDir.absolutePath
         env["TMPDIR"] = tmpDir.absolutePath
         env["LD_LIBRARY_PATH"] = libSearchPath
+        env["MYSQL_PWD"] = DEFAULT_DB_PASS
 
         val proc = pb.start()
         val stdoutFuture = executor.submit<String> {
@@ -662,13 +659,24 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         return CliResult(proc.exitValue(), outText, errText)
     }
 
+    private fun escapeSqlLiteral(value: String): String {
+        return value
+            .replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\u0000", "")
+            .replace("\r", "")
+            .replace("\n", "")
+    }
+
     /**
      * Sincroniza el usuario administrador (`cajita_admin`) y su contraseña con el servidor real MariaDB,
      * otorgándole el 100% de privilegios DBA (`GRANT ALL PRIVILEGES ON *.* WITH GRANT OPTION`).
      */
     fun syncAdminUserCredentials() {
-        val user = getDbUser().replace("'", "")
-        val pass = getDbPassword().replace("'", "\\'")
+        val rawUser = getDbUser()
+        val user = runCatching { SecurityUtils.requireValidSqlIdentifier(rawUser, "usuario") }
+            .getOrDefault(DEFAULT_DB_USER)
+        val pass = escapeSqlLiteral(getDbPassword())
         val sql = """
             CREATE DATABASE IF NOT EXISTS `$DEFAULT_DB_NAME` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
             CREATE USER IF NOT EXISTS '$user'@'%' IDENTIFIED VIA mysql_native_password USING PASSWORD('$pass');
@@ -689,8 +697,18 @@ class EmbeddedDatabaseEngine(private val context: Context) {
     }
 
     private fun sanitizeDbName(name: String): String {
-        val cleaned = name.trim().replace(Regex("[^a-zA-Z0-9_]"), "")
-        return if (cleaned.isEmpty()) DEFAULT_DB_NAME else cleaned.take(64)
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return DEFAULT_DB_NAME
+        return SecurityUtils.requireValidSqlIdentifier(trimmed, "nombre de base de datos")
+    }
+
+    fun listUserDatabases(): List<String> {
+        val dbListRes = runMariaDbCli(null, "SHOW DATABASES;")
+        if (dbListRes.exitCode != 0) return emptyList()
+        val systemSchemas = setOf("information_schema", "performance_schema", "mysql", "sys")
+        val lines = dbListRes.stdout.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val dbNames = if (lines.size > 1) lines.drop(1) else emptyList()
+        return dbNames.filter { !systemSchemas.contains(it.lowercase()) }
     }
 
     fun listDatabasesJson(): JSONArray {
@@ -728,15 +746,25 @@ class EmbeddedDatabaseEngine(private val context: Context) {
     fun createDatabase(dbName: String, appUser: String?, appPassword: String?): JSONObject {
         val safeName = sanitizeDbName(dbName)
 
-        if (!appUser.isNullOrBlank() && !appPassword.isNullOrBlank() && appPassword.length >= 4) {
+        if (!appUser.isNullOrBlank() && !appPassword.isNullOrBlank()) {
+            val safeUser = SecurityUtils.requireValidSqlIdentifier(appUser, "usuario de base de datos")
+            if (safeUser.lowercase() in setOf("root", "mysql", "mariadb.sys", "mysql.sys")) {
+                throw IllegalArgumentException("Usuario de base de datos reservado: $safeUser")
+            }
+            if (appPassword.length < 8) {
+                throw IllegalArgumentException("La contraseña del usuario de BD debe tener al menos 8 caracteres.")
+            }
             prefs.edit()
-                .putString("db_custom_user", appUser.trim())
+                .putString("db_custom_user", safeUser)
                 .putString("db_custom_pass", appPassword)
                 .apply()
         }
 
-        val activeUser = getDbUser().replace("'", "")
-        val activePass = getDbPassword().replace("'", "\\'")
+        val activeUser = runCatching {
+            SecurityUtils.requireValidSqlIdentifier(getDbUser(), "usuario")
+        }.getOrDefault(DEFAULT_DB_USER)
+        val activePass = escapeSqlLiteral(getDbPassword())
+        val safeValueLiteral = escapeSqlLiteral(safeName)
 
         val sql = """
             CREATE DATABASE IF NOT EXISTS `$safeName` CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
@@ -746,7 +774,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
                 `valor` TEXT NOT NULL,
                 `creado_en` TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-            INSERT INTO `$safeName`.`info_sistema` (`clave`, `valor`) VALUES ('base_creada', '$safeName');
+            INSERT INTO `$safeName`.`info_sistema` (`clave`, `valor`) VALUES ('base_creada', '$safeValueLiteral');
             CREATE USER IF NOT EXISTS '$activeUser'@'%' IDENTIFIED VIA mysql_native_password USING PASSWORD('$activePass');
             ALTER USER '$activeUser'@'%' IDENTIFIED VIA mysql_native_password USING PASSWORD('$activePass');
             GRANT ALL PRIVILEGES ON *.* TO '$activeUser'@'%' WITH GRANT OPTION;
@@ -771,7 +799,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
     }
 
     fun executeSqlJson(database: String, sql: String): JSONObject {
-        val safeDb = database.trim().ifEmpty { DEFAULT_DB_NAME }
+        val safeDb = sanitizeDbName(database)
         val trimmedSql = sql.trim()
         val cols = JSONArray()
         val rows = JSONArray()
@@ -941,7 +969,6 @@ class EmbeddedDatabaseEngine(private val context: Context) {
                 INTERNAL_MARIADB_PORT.toString(),
                 "-u",
                 "root",
-                "-p$DEFAULT_DB_PASS",
                 "--default-character-set=utf8mb4",
                 "-D",
                 safeDb
@@ -954,6 +981,7 @@ class EmbeddedDatabaseEngine(private val context: Context) {
             env["HOME"] = mariadbRootDir.absolutePath
             env["TMPDIR"] = tmpDir.absolutePath
             env["LD_LIBRARY_PATH"] = libSearchPath
+            env["MYSQL_PWD"] = DEFAULT_DB_PASS
 
             val proc = pb.start()
             val stdoutFuture = executor.submit<String> {

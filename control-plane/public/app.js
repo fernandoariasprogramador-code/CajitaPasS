@@ -14,7 +14,6 @@
  */
 
 const TOKEN_STORAGE_KEY = 'cps_auth_jwt_token';
-const RAW_KEY_STORAGE_KEY = 'cps_auth_api_key';
 
 let isBusyDeploying = false;
 let heartbeatTimer = null;
@@ -54,6 +53,8 @@ const zipRouteSelect = document.getElementById('zipRouteSelect');
 const zipCustomRouteWrap = document.getElementById('zipCustomRouteWrap');
 const zipRoutePath = document.getElementById('zipRoutePath');
 const zipDbName = document.getElementById('zipDbName');
+const zipDeployMode = document.getElementById('zipDeployMode');
+const zipPreservePaths = document.getElementById('zipPreservePaths');
 const zipFileInput = document.getElementById('zipFileInput');
 const zipDropzone = document.getElementById('zipDropzone');
 const zipChosenText = document.getElementById('zipChosenText');
@@ -65,6 +66,8 @@ const gitRouteSelect = document.getElementById('gitRouteSelect');
 const gitCustomRouteWrap = document.getElementById('gitCustomRouteWrap');
 const gitRoutePath = document.getElementById('gitRoutePath');
 const gitDbName = document.getElementById('gitDbName');
+const gitDeployMode = document.getElementById('gitDeployMode');
+const gitPreservePaths = document.getElementById('gitPreservePaths');
 const gitRepoUrl = document.getElementById('gitRepoUrl');
 const gitBranch = document.getElementById('gitBranch');
 const btnDeployGit = document.getElementById('btnDeployGit');
@@ -326,17 +329,17 @@ const btnCloseModalResult = document.getElementById('btnCloseModalResult');
 const confettiContainer = document.getElementById('confettiContainer');
 
 // ============================================================================
-// 1. GESTIÓN TRANSPARENTE DE SESIÓN (JWT + X-API-KEY)
+// 1. GESTIÓN TRANSPARENTE DE SESIÓN (BEARER TOKEN FIRMADO)
 // ============================================================================
 
-function saveCredentials(token, rawKey) {
+function saveCredentials(token) {
   try {
-    localStorage.setItem(TOKEN_STORAGE_KEY, token);
-    sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    if (rawKey) {
-      localStorage.setItem(RAW_KEY_STORAGE_KEY, rawKey);
-      sessionStorage.setItem(RAW_KEY_STORAGE_KEY, rawKey);
+    if (token) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
     }
+    localStorage.removeItem('cps_auth_api_key');
+    sessionStorage.removeItem('cps_auth_api_key');
   } catch (_e) {}
 }
 
@@ -352,34 +355,20 @@ function getToken() {
   }
 }
 
-function getRawApiKey() {
-  try {
-    return (
-      localStorage.getItem(RAW_KEY_STORAGE_KEY) ||
-      sessionStorage.getItem(RAW_KEY_STORAGE_KEY) ||
-      getToken()
-    );
-  } catch (_e) {
-    return '';
-  }
-}
-
 function clearToken() {
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    localStorage.removeItem(RAW_KEY_STORAGE_KEY);
-    sessionStorage.removeItem(RAW_KEY_STORAGE_KEY);
+    localStorage.removeItem('cps_auth_api_key');
+    sessionStorage.removeItem('cps_auth_api_key');
   } catch (_e) {}
 }
 
 function authHeaders(extra = {}) {
   const token = getToken();
-  const apiKey = getRawApiKey();
   return {
     ...extra,
-    Authorization: `Bearer ${token}`,
-    'X-API-Key': apiKey
+    Authorization: `Bearer ${token}`
   };
 }
 
@@ -563,6 +552,7 @@ function syncAllData() {
   fetchFailoverStatus();
   fetchExpertConfig();
   fetchResourcesSnapshot();
+  fetchSystemInfoAndSecurity();
   updateResourcesPollTimer();
 }
 
@@ -631,7 +621,7 @@ if (setupForm) {
         return;
       }
 
-      saveCredentials(data.token || pass, pass);
+      saveCredentials(data.token);
       inputSetupPass.value = '';
       inputSetupConfirm.value = '';
       launchConfetti();
@@ -671,15 +661,14 @@ loginForm.addEventListener('submit', async (e) => {
     const res = await fetch('./api/auth/login', {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': secret
+        'Content-Type': 'application/json'
       },
       body: JSON.stringify({ password: secret, apiKey: secret })
     });
 
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
-      saveCredentials(data.token || secret, secret);
+      saveCredentials(data.token);
       inputSecretKey.value = '';
       showDashboardView();
       return;
@@ -813,6 +802,8 @@ btnDeployZip.addEventListener('click', async () => {
   const routePath = resolveDeployRouteOrWarn(zipRouteCtrl);
   if (!routePath) return;
   const dbName = zipDbName ? zipDbName.value.trim() : '';
+  const deployMode = zipDeployMode ? zipDeployMode.value : 'update';
+  const preservePaths = zipPreservePaths ? zipPreservePaths.value.trim() : '';
   zipAppName.value = appName;
 
   const formData = new FormData();
@@ -820,12 +811,16 @@ btnDeployZip.addEventListener('click', async () => {
   formData.append('appRole', appRole);
   formData.append('routePath', routePath);
   formData.append('healthPath', '/health');
+  formData.append('deployMode', deployMode);
+  if (preservePaths) formData.append('preservePaths', preservePaths);
   if (dbName) formData.append('dbName', dbName);
   formData.append('artifact', file);
 
   const deployQuery = `?appName=${encodeURIComponent(appName)}&appRole=${encodeURIComponent(
     appRole
-  )}&routePath=${encodeURIComponent(routePath)}${dbName ? `&dbName=${encodeURIComponent(dbName)}` : ''}`;
+  )}&routePath=${encodeURIComponent(routePath)}&deployMode=${encodeURIComponent(deployMode)}${
+    preservePaths ? `&preservePaths=${encodeURIComponent(preservePaths)}` : ''
+  }${dbName ? `&dbName=${encodeURIComponent(dbName)}` : ''}`;
 
   await runProtectedUpdate({
     label: `Instalando ${file.name} en "${appName}" (${appRole} -> ${routePath})...`,
@@ -856,6 +851,8 @@ btnDeployGit.addEventListener('click', async () => {
   const repoUrl = gitRepoUrl.value.trim();
   const branch = gitBranch.value.trim() || 'main';
   const dbName = gitDbName ? gitDbName.value.trim() : '';
+  const deployMode = gitDeployMode ? gitDeployMode.value : 'update';
+  const preservePaths = gitPreservePaths ? gitPreservePaths.value.trim() : '';
 
   if (!repoUrl) {
     showResultModal({
@@ -882,7 +879,17 @@ btnDeployGit.addEventListener('click', async () => {
           ...authHeaders(),
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ appName, appRole, routePath, repoUrl, branch, healthPath: '/health', dbName })
+        body: JSON.stringify({
+          appName,
+          appRole,
+          routePath,
+          repoUrl,
+          branch,
+          healthPath: '/health',
+          dbName,
+          deployMode,
+          preservePaths
+        })
       })
   });
 });
@@ -969,10 +976,13 @@ async function runProtectedUpdate({
       if (Array.isArray(missingDeps) && missingDeps.length > 0) {
         openDependenciesModal(appName, true);
       } else {
+        const preserved = Boolean(data?.deployment?.preservedData);
         showResultModal({
           type: 'success',
-          title: '¡Sistema actualizado con éxito!',
-          desc: 'Tu nueva versión pasó la prueba y ya está online para todos sin haber cortado el servicio.',
+          title: preserved ? '¡App actualizada sin perder datos!' : '¡Sistema actualizado con éxito!',
+          desc: preserved
+            ? 'El código nuevo pasó la prueba y tus carpetas de datos, uploads y .env se mantuvieron intactos.'
+            : 'Tu nueva versión pasó la prueba y ya está online para todos sin haber cortado el servicio.',
           pill: '✨ ¡Todo andando de diez!'
         });
       }
@@ -982,9 +992,9 @@ async function runProtectedUpdate({
     // FALLO DE LA NUEVA VERSIÓN (Auto-protección / conserva la versión anterior)
     showResultModal({
       type: 'warning',
-      title: 'El archivo nuevo tenía un problema.',
-      desc: 'El sistema antiguo sigue funcionando sin problemas.',
-      pill: '🛡️ Tranqui: cancelamos el archivo con error automáticamente para que tu app nunca se caiga.'
+      title: data?.rolledBack ? 'Rollback automático completado' : 'El archivo nuevo tenía un problema.',
+      desc: data?.error || 'El sistema antiguo sigue funcionando sin problemas.',
+      pill: '🛡️ Tranqui: cancelamos el paquete con error automáticamente para que tu app nunca se caiga.'
     });
   } catch (_err) {
     modalUpdating.classList.add('hidden');
@@ -1304,6 +1314,8 @@ async function loadProjects() {
         gitRouteCtrl.setValue(route);
         if (zipDbName) zipDbName.value = db;
         if (gitDbName) gitDbName.value = db;
+        if (zipDeployMode) zipDeployMode.value = 'update';
+        if (gitDeployMode) gitDeployMode.value = 'update';
         window.scrollTo({ top: 0, behavior: 'smooth' });
       });
     });
@@ -2609,7 +2621,7 @@ function renderBridgeStatus(rawPayload) {
     if (dbPortEl) dbPortEl.textContent = bridge.port || 3306;
     if (dbNameEl) dbNameEl.textContent = bridge.database || 'cajitapaas';
     if (dbUserEl) dbUserEl.textContent = bridge.user || 'cajita_admin';
-    if (dbPassEl) dbPassEl.textContent = bridge.password || getRawApiKey() || 'cajitapaas2026';
+    if (dbPassEl) dbPassEl.textContent = bridge.password || 'cajitapaas2026';
     if (dbAllowedIpEl) dbAllowedIpEl.textContent = bridge.allowedIp || 'Cualquier PC de tu red Wi-Fi';
     if (dbActiveConnsEl) dbActiveConnsEl.textContent = bridge.activeConnections ?? 0;
   } else {
@@ -3354,3 +3366,266 @@ window.addEventListener('DOMContentLoaded', async () => {
     showLoginView();
   }
 });
+
+// ============================================================================
+// 10. ACTUALIZACIÓN OTA (APK), BACKUP COMPLETO Y SEGURIDAD DEL CONTROL PLANE
+// ============================================================================
+
+const cpsVersionBadge = document.getElementById('cpsVersionBadge');
+const otaCurrentVerVal = document.getElementById('otaCurrentVerVal');
+const otaStatusText = document.getElementById('otaStatusText');
+const btnCheckOtaUpdate = document.getElementById('btnCheckOtaUpdate');
+const btnInstallOtaUpdate = document.getElementById('btnInstallOtaUpdate');
+
+const btnExportSystemBackup = document.getElementById('btnExportSystemBackup');
+const systemBackupFileInput = document.getElementById('systemBackupFileInput');
+const btnImportSystemBackup = document.getElementById('btnImportSystemBackup');
+const systemBackupStatusText = document.getElementById('systemBackupStatusText');
+
+const remoteControlOptInSwitch = document.getElementById('remoteControlOptInSwitch');
+const remoteControlStateTitle = document.getElementById('remoteControlStateTitle');
+const inputCurrentAdminPass = document.getElementById('inputCurrentAdminPass');
+const inputNewAdminPass = document.getElementById('inputNewAdminPass');
+const btnChangeAdminPass = document.getElementById('btnChangeAdminPass');
+const btnRotateSessions = document.getElementById('btnRotateSessions');
+
+async function fetchSystemInfoAndSecurity() {
+  if (!getToken()) return;
+  try {
+    const infoRes = await fetch('./api/v1/system/info', { headers: authHeaders() });
+    if (infoRes.ok) {
+      const info = await infoRes.json();
+      const label = `v${info.versionName || '1.0'} (#${info.versionCode || 1})`;
+      if (cpsVersionBadge) cpsVersionBadge.textContent = `CPS ${label}`;
+      if (otaCurrentVerVal) otaCurrentVerVal.textContent = label;
+    }
+  } catch (_e) {}
+
+  try {
+    const secRes = await fetch('./api/v1/security/remote-access', { headers: authHeaders() });
+    if (secRes.ok) {
+      const sec = await secRes.json();
+      renderRemoteControlOptIn(Boolean(sec.allowRemoteControlPlane));
+    }
+  } catch (_e) {}
+}
+
+function renderRemoteControlOptIn(allowed) {
+  if (remoteControlOptInSwitch) remoteControlOptInSwitch.checked = Boolean(allowed);
+  if (remoteControlStateTitle) {
+    remoteControlStateTitle.textContent = allowed
+      ? 'Acceso remoto a /_control por Túnel: HABILITADO (Protegido con Bearer)'
+      : 'Acceso remoto a /_control por Túnel: BLOQUEADO (Recomendado)';
+    remoteControlStateTitle.style.color = allowed ? 'var(--amber)' : 'var(--accent-mint)';
+  }
+}
+
+if (remoteControlOptInSwitch) {
+  remoteControlOptInSwitch.addEventListener('change', async () => {
+    const want = remoteControlOptInSwitch.checked;
+    try {
+      const res = await fetch('./api/v1/security/remote-access', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowRemoteControlPlane: want })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        renderRemoteControlOptIn(Boolean(data.allowRemoteControlPlane));
+      } else {
+        remoteControlOptInSwitch.checked = !want;
+        alert(data.error || 'No se pudo cambiar la política de acceso remoto.');
+      }
+    } catch (_e) {
+      remoteControlOptInSwitch.checked = !want;
+    }
+  });
+}
+
+if (btnChangeAdminPass) {
+  btnChangeAdminPass.addEventListener('click', async () => {
+    const currentPassword = inputCurrentAdminPass ? inputCurrentAdminPass.value.trim() : '';
+    const newPassword = inputNewAdminPass ? inputNewAdminPass.value.trim() : '';
+    if (!currentPassword || newPassword.length < 6) {
+      alert('Ingresá tu contraseña actual y una nueva contraseña de al menos 6 caracteres.');
+      return;
+    }
+    btnChangeAdminPass.disabled = true;
+    try {
+      const res = await fetch('./api/auth/change-password', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword, newPassword })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.token) {
+        saveCredentials(data.token);
+        if (inputCurrentAdminPass) inputCurrentAdminPass.value = '';
+        if (inputNewAdminPass) inputNewAdminPass.value = '';
+        showResultModal({
+          type: 'success',
+          title: 'Contraseña y sesiones actualizadas',
+          desc: data.message || 'Se cambió la contraseña y se invalidaron todos los tokens anteriores.',
+          pill: '🔐 Nuevo token HMAC emitido'
+        });
+      } else {
+        alert(data.error || 'No se pudo cambiar la contraseña.');
+      }
+    } finally {
+      btnChangeAdminPass.disabled = false;
+    }
+  });
+}
+
+if (btnRotateSessions) {
+  btnRotateSessions.addEventListener('click', async () => {
+    btnRotateSessions.disabled = true;
+    try {
+      const res = await fetch('./api/auth/rotate-token', {
+        method: 'POST',
+        headers: authHeaders()
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.token) {
+        saveCredentials(data.token);
+        showResultModal({
+          type: 'success',
+          title: 'Sesiones rotadas',
+          desc: data.message || 'Todos los tokens anteriores fueron revocados.',
+          pill: '🔄 Sesión actual renovada'
+        });
+      } else {
+        alert(data.error || 'No se pudo rotar el token.');
+      }
+    } finally {
+      btnRotateSessions.disabled = false;
+    }
+  });
+}
+
+if (btnCheckOtaUpdate) {
+  btnCheckOtaUpdate.addEventListener('click', async () => {
+    btnCheckOtaUpdate.disabled = true;
+    if (otaStatusText) otaStatusText.textContent = 'Consultando GitHub Releases...';
+    try {
+      const res = await fetch('./api/v1/system/update/check', { headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (otaStatusText) otaStatusText.textContent = data.error || 'Error verificando actualización.';
+        return;
+      }
+      if (data.updateAvailable) {
+        if (otaStatusText) {
+          otaStatusText.innerHTML = `<strong style="color:var(--accent-mint);">Nueva versión v${escapeResHtml(data.remoteVersionName)} (#${data.remoteVersionCode}) disponible</strong> · ${escapeResHtml(data.changelog || '')}`;
+        }
+        if (btnInstallOtaUpdate) btnInstallOtaUpdate.classList.remove('hidden');
+      } else {
+        if (otaStatusText) otaStatusText.textContent = `Estás al día (v${data.currentVersionName || '1.0'}).`;
+        if (btnInstallOtaUpdate) btnInstallOtaUpdate.classList.add('hidden');
+      }
+    } catch (_e) {
+      if (otaStatusText) otaStatusText.textContent = 'Sin conexión con GitHub Releases.';
+    } finally {
+      btnCheckOtaUpdate.disabled = false;
+    }
+  });
+}
+
+if (btnInstallOtaUpdate) {
+  btnInstallOtaUpdate.addEventListener('click', async () => {
+    btnInstallOtaUpdate.disabled = true;
+    btnInstallOtaUpdate.textContent = '⏳ Descargando y verificando SHA-256...';
+    if (otaStatusText) otaStatusText.textContent = 'Descargando APK y verificando firma SHA-256...';
+    try {
+      const res = await fetch('./api/v1/system/update/download-install', {
+        method: 'POST',
+        headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (otaStatusText) otaStatusText.textContent = data.message || 'Instalador iniciado en el celular.';
+        showResultModal({
+          type: data.status === 'permission_required' ? 'warning' : 'success',
+          title: data.status === 'permission_required' ? 'Permiso requerido en Android' : 'Actualización OTA lista',
+          desc: data.message || 'Confirmá la instalación en la pantalla del teléfono. Tus apps y bases de datos quedan intactas.',
+          pill: data.sha256Verified ? `🔒 SHA-256 verificado (${String(data.sha256 || '').slice(0, 12)}...)` : '📲 Instalador Android'
+        });
+      } else {
+        if (otaStatusText) otaStatusText.textContent = data.error || 'Error en actualización OTA.';
+        alert(data.error || 'No se pudo completar la actualización OTA.');
+      }
+    } catch (_e) {
+      if (otaStatusText) otaStatusText.textContent = 'Error de conexión durante la descarga OTA.';
+    } finally {
+      btnInstallOtaUpdate.disabled = false;
+      btnInstallOtaUpdate.textContent = '⬇️ Descargar e Instalar (SHA-256)';
+    }
+  });
+}
+
+if (btnExportSystemBackup) {
+  btnExportSystemBackup.addEventListener('click', async () => {
+    btnExportSystemBackup.disabled = true;
+    if (systemBackupStatusText) systemBackupStatusText.textContent = 'Empaquetando apps, .env y bases de datos MariaDB...';
+    try {
+      const res = await fetch('./api/v1/system/backup/export', { headers: authHeaders() });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (systemBackupStatusText) systemBackupStatusText.textContent = err.error || 'Error exportando backup.';
+        return;
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cajitapaas-backup-${new Date().toISOString().slice(0, 10)}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      if (systemBackupStatusText) systemBackupStatusText.textContent = '✅ Backup completo descargado.';
+    } catch (_e) {
+      if (systemBackupStatusText) systemBackupStatusText.textContent = 'Error de conexión exportando backup.';
+    } finally {
+      btnExportSystemBackup.disabled = false;
+    }
+  });
+}
+
+if (btnImportSystemBackup && systemBackupFileInput) {
+  btnImportSystemBackup.addEventListener('click', () => systemBackupFileInput.click());
+  systemBackupFileInput.addEventListener('change', async () => {
+    const file = systemBackupFileInput.files && systemBackupFileInput.files[0];
+    if (!file) return;
+    btnImportSystemBackup.disabled = true;
+    if (systemBackupStatusText) systemBackupStatusText.textContent = `Restaurando ${file.name}...`;
+    try {
+      const fd = new FormData();
+      fd.append('backup', file);
+      const res = await fetch('./api/v1/system/backup/import', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: fd
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (systemBackupStatusText) systemBackupStatusText.textContent = data.message || 'Backup restaurado.';
+        syncAllData();
+        launchConfetti();
+        showResultModal({
+          type: 'success',
+          title: 'Backup restaurado con éxito',
+          desc: data.message || 'Apps y bases de datos restauradas.',
+          pill: '🧳 Migración completada'
+        });
+      } else {
+        if (systemBackupStatusText) systemBackupStatusText.textContent = data.error || 'Error restaurando backup.';
+        alert(data.error || 'Error restaurando backup.');
+      }
+    } finally {
+      systemBackupFileInput.value = '';
+      btnImportSystemBackup.disabled = false;
+    }
+  });
+}

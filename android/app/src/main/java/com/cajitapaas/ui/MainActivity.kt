@@ -12,18 +12,28 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import com.cajitapaas.core.AppSelfUpdater
 import com.cajitapaas.core.PaaSRuntimeService
+import kotlin.concurrent.thread
 
 /**
  * Actividad principal de CPS (CajitaPaaS):
  * Inicia el ForegroundService con WakeLock/WifiLock + servidor en puerto 4000,
- * solicita exclusión de optimización de batería (Doze) para que no se caiga al apagar la pantalla
+ * solicita exclusión de optimización de batería (Doze) para que no se caiga al apagar la pantalla,
+ * muestra un banner nativo cuando existe una actualización OTA verificada por SHA-256
  * y abre el Panel Administrativo Web dentro de la APK.
  */
 class MainActivity : Activity() {
@@ -35,18 +45,75 @@ class MainActivity : Activity() {
 
     private var webView: WebView? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private lateinit var updater: AppSelfUpdater
+    private var otaBannerLayout: LinearLayout? = null
+    private var otaBannerText: TextView? = null
+    private var otaInstallButton: Button? = null
 
     @SuppressLint("SetJavaScriptEnabled", "BatteryLife")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updater = AppSelfUpdater(applicationContext)
 
         requestNotificationAndBatteryExemption()
         startPaaSService()
 
+        val rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D131A"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val banner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#112C26"))
+            setPadding(28, 18, 28, 18)
+            visibility = View.GONE
+        }
+
+        val bannerMsg = TextView(this).apply {
+            setTextColor(Color.parseColor("#F5F9FC"))
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val btnUpdate = Button(this).apply {
+            text = "Actualizar OTA"
+            setBackgroundColor(Color.parseColor("#00E5A3"))
+            setTextColor(Color.parseColor("#062117"))
+            textSize = 12f
+            setPadding(24, 10, 24, 10)
+            setOnClickListener { triggerNativeOtaInstall() }
+        }
+
+        val btnDismiss = Button(this).apply {
+            text = "✕"
+            setBackgroundColor(Color.TRANSPARENT)
+            setTextColor(Color.parseColor("#8DA2B5"))
+            textSize = 14f
+            setOnClickListener { banner.visibility = View.GONE }
+        }
+
+        banner.addView(bannerMsg)
+        banner.addView(btnUpdate)
+        banner.addView(btnDismiss)
+        otaBannerLayout = banner
+        otaBannerText = bannerMsg
+        otaInstallButton = btnUpdate
+
         val wv = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#0D131A"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = true
@@ -66,7 +133,7 @@ class MainActivity : Activity() {
                             addCategory(Intent.CATEGORY_OPENABLE)
                             type = "*/*"
                         }
-                        startActivityForResult(Intent.createChooser(intent, "Seleccionar archivo .ZIP"), FILE_CHOOSER_RESULT_CODE)
+                        startActivityForResult(Intent.createChooser(intent, "Seleccionar archivo"), FILE_CHOOSER_RESULT_CODE)
                         true
                     } catch (_: Exception) {
                         this@MainActivity.filePathCallback = null
@@ -76,13 +143,54 @@ class MainActivity : Activity() {
             }
         }
 
-        setContentView(wv)
+        rootLayout.addView(banner)
+        rootLayout.addView(wv)
+        setContentView(rootLayout)
         webView = wv
 
         // Pequeña espera de 600ms para que el servidor del ForegroundService abra el puerto 4000
         wv.postDelayed({
             wv.loadUrl("http://127.0.0.1:4000")
         }, 600)
+
+        checkOtaSilentlyOnStartup()
+    }
+
+    private fun checkOtaSilentlyOnStartup() {
+        thread(name = "CPS-Native-OTA-Check", isDaemon = true) {
+            runCatching {
+                val info = updater.checkForUpdate()
+                if (info.optBoolean("updateAvailable", false)) {
+                    val verName = info.optString("remoteVersionName", "nueva")
+                    runOnUiThread {
+                        otaBannerText?.text = "Nueva versión disponible: v$verName (datos y apps preservados)"
+                        otaBannerLayout?.visibility = View.VISIBLE
+                    }
+                }
+            }
+        }
+    }
+
+    private fun triggerNativeOtaInstall() {
+        otaInstallButton?.isEnabled = false
+        otaInstallButton?.text = "Descargando..."
+        thread(name = "CPS-Native-OTA-Install", isDaemon = true) {
+            val result = runCatching { updater.downloadAndInstallUpdate() }
+            runOnUiThread {
+                otaInstallButton?.isEnabled = true
+                otaInstallButton?.text = "Actualizar OTA"
+                result.onSuccess { json ->
+                    val status = json.optString("status", "")
+                    val msg = json.optString("message", "Instalador iniciado.")
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    if (status == "installer_launched") {
+                        otaBannerLayout?.visibility = View.GONE
+                    }
+                }.onFailure { err ->
+                    Toast.makeText(this, "Error OTA: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     @SuppressLint("BatteryLife")

@@ -22,13 +22,17 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
 import java.net.URLDecoder
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
 
 /**
@@ -48,8 +52,19 @@ class EmbeddedControlPlaneServer(
     companion object {
         private const val TAG = "CPSHttpServer"
         private const val PREF_PROJECTS_KEY = "deployed_projects_v2_json"
+        private const val PREF_REMOTE_CONTROL_OPT_IN = "tunnel_control_plane_opt_in"
         const val GATEWAY_PORT = 8080
         private const val MAX_LOG_LINES_PER_APP = 300
+        private const val MAX_ZIP_ENTRIES = 5_000
+        private const val MAX_ZIP_UNCOMPRESSED_BYTES = 250L * 1024L * 1024L
+        private const val MAX_ZIP_COMPRESSION_RATIO = 100L
+        private const val AUTH_WINDOW_MS = 10L * 60L * 1000L
+        private const val AUTH_MAX_FREE_ATTEMPTS = 5
+        private val DEFAULT_PERSIST_NAMES = setOf(
+            "data", "storage", "uploads", "logs", ".env", ".env.production", ".env.local",
+            "appsettings.json", "appsettings.production.json"
+        )
+        private val DEFAULT_PERSIST_EXTENSIONS = setOf(".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm")
         private val BUILTIN_NODE_MODULES = setOf(
             "assert", "async_hooks", "buffer", "child_process", "cluster", "console",
             "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain",
@@ -103,12 +118,24 @@ class EmbeddedControlPlaneServer(
         }
     }
 
+    private data class AuthRateBucket(
+        var failures: Int = 0,
+        var windowStartMs: Long = 0L,
+        var blockedUntilMs: Long = 0L
+    )
+
+    private val authRateBuckets = ConcurrentHashMap<String, AuthRateBucket>()
+
     private val prefs by lazy {
-        context.getSharedPreferences("cps_admin_prefs", Context.MODE_PRIVATE)
+        SecurePrefsManager.getPrefs(context)
     }
 
     private val dbEngine by lazy {
         EmbeddedDatabaseEngine(context.applicationContext)
+    }
+
+    private val appSelfUpdater by lazy {
+        AppSelfUpdater(context.applicationContext)
     }
 
     private val deployedAppsBaseDir by lazy {
@@ -261,7 +288,12 @@ class EmbeddedControlPlaneServer(
             runCatching { sock.close() }
         }
         appProcesses.remove(appName)?.let { proc ->
-            runCatching { proc.destroyForcibly() }
+            runCatching { proc.destroy() }
+            runCatching {
+                if (!proc.waitFor(1200, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    proc.destroyForcibly()
+                }
+            }
         }
     }
 
@@ -503,16 +535,16 @@ class EmbeddedControlPlaneServer(
             .redirectErrorStream(true)
 
         val env = pb.environment()
-        // Cargar variables del archivo .env si existe en appRoot o junto al script
+        // Cargar variables del archivo .env si existe en appRoot o junto al script (validando claves seguras)
         for (candidateEnv in listOf(File(appRoot, ".env"), File(entryScript.parentFile ?: appRoot, ".env"))) {
             if (candidateEnv.exists() && candidateEnv.isFile) {
                 runCatching {
-                    candidateEnv.readLines().forEach { rawLine ->
+                    candidateEnv.readLines(Charsets.UTF_8).forEach { rawLine ->
                         val trimmed = rawLine.trim()
                         if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && trimmed.contains("=")) {
                             val k = trimmed.substringBefore("=").trim()
-                            val v = trimmed.substringAfter("=").trim().trim('"', '\'')
-                            if (k.isNotEmpty()) env[k] = v
+                            val v = SecurityUtils.sanitizeEnvValue(trimmed.substringAfter("=")).trim('"', '\'')
+                            if (SecurityUtils.isSafeEnvKey(k)) env[k] = v
                         }
                     }
                 }
@@ -870,12 +902,12 @@ class EmbeddedControlPlaneServer(
         for (candidateEnv in listOf(File(appRoot, ".env"), File(contentRoot, ".env"))) {
             if (candidateEnv.exists() && candidateEnv.isFile) {
                 runCatching {
-                    candidateEnv.readLines().forEach { rawLine ->
+                    candidateEnv.readLines(Charsets.UTF_8).forEach { rawLine ->
                         val trimmed = rawLine.trim()
                         if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && trimmed.contains("=")) {
                             val k = trimmed.substringBefore("=").trim()
-                            val v = trimmed.substringAfter("=").trim().trim('"', '\'')
-                            if (k.isNotEmpty()) env[k] = v
+                            val v = SecurityUtils.sanitizeEnvValue(trimmed.substringAfter("=")).trim('"', '\'')
+                            if (SecurityUtils.isSafeEnvKey(k)) env[k] = v
                         }
                     }
                 }
@@ -1253,8 +1285,8 @@ class EmbeddedControlPlaneServer(
                         val trimmed = rawLine.trim()
                         if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && trimmed.contains("=")) {
                             val k = trimmed.substringBefore("=").trim()
-                            val v = trimmed.substringAfter("=").trim().trim('"', '\'')
-                            if (k.isNotEmpty()) env[k] = v
+                            val v = SecurityUtils.sanitizeEnvValue(trimmed.substringAfter("=")).trim('"', '\'')
+                            if (SecurityUtils.isSafeEnvKey(k)) env[k] = v
                         }
                     }
                 }
@@ -1385,18 +1417,20 @@ class EmbeddedControlPlaneServer(
                 val pkg = JSONObject(pkgFile.readText(Charsets.UTF_8))
                 val startCmd = pkg.optJSONObject("scripts")?.optString("start", "") ?: ""
                 if (startCmd.contains(".js") || startCmd.contains(".mjs") || startCmd.contains(".cjs")) {
-                    val scriptToken = startCmd.split(" ").firstOrNull {
-                        it.endsWith(".js") || it.endsWith(".mjs") || it.endsWith(".cjs")
+                    val scriptToken = startCmd.split(Regex("\\s+")).firstOrNull { tok ->
+                        (tok.endsWith(".js") || tok.endsWith(".mjs") || tok.endsWith(".cjs")) &&
+                            !tok.contains(";") && !tok.contains("&") && !tok.contains("|") &&
+                            !tok.contains("$") && !tok.contains("`")
                     }
                     if (!scriptToken.isNullOrBlank()) {
-                        val f = File(appRoot, scriptToken.removePrefix("./"))
-                        if (f.exists() && f.isFile) return f
+                        val f = SecurityUtils.safeResolveWithin(appRoot, scriptToken.removePrefix("./"))
+                        if (f != null && f.exists() && f.isFile) return f
                     }
                 }
                 val mainField = pkg.optString("main", "").trim()
                 if (mainField.isNotEmpty()) {
-                    val f = File(appRoot, mainField.removePrefix("./"))
-                    if (f.exists() && f.isFile) return f
+                    val f = SecurityUtils.safeResolveWithin(appRoot, mainField.removePrefix("./"))
+                    if (f != null && f.exists() && f.isFile) return f
                 }
             }
         }
@@ -1487,7 +1521,7 @@ class EmbeddedControlPlaneServer(
             }
 
             if (method.equals("OPTIONS", ignoreCase = true)) {
-                sendCorsPreflightResponse(out)
+                sendDeployedAppCorsPreflightResponse(out)
                 runCatching { out.flush() }
                 return
             }
@@ -1512,7 +1546,148 @@ class EmbeddedControlPlaneServer(
         }
     }
 
-    private fun sendCorsPreflightResponse(out: OutputStream) {
+    private fun isRemoteControlPlaneAllowed(): Boolean {
+        return prefs.getBoolean(PREF_REMOTE_CONTROL_OPT_IN, false)
+    }
+
+    private fun isPublicTunnelRequest(remoteIp: String, headers: Map<String, String>): Boolean {
+        if (headers.containsKey("cf-connecting-ip") ||
+            headers.containsKey("cf-ray") ||
+            headers.containsKey("cf-visitor") ||
+            headers.containsKey("x-forwarded-for") ||
+            headers["x-forwarded-proto"]?.equals("https", ignoreCase = true) == true
+        ) {
+            return true
+        }
+        val rawHost = headers["host"]?.trim().orEmpty()
+        if (rawHost.isNotEmpty()) {
+            val hostOnly = if (rawHost.startsWith("[")) {
+                rawHost.substringBefore("]") + "]"
+            } else {
+                rawHost.substringBefore(":")
+            }
+            if (!SecurityUtils.isPrivateOrLanIp(hostOnly)) {
+                return true
+            }
+        }
+        return !SecurityUtils.isPrivateOrLanIp(remoteIp)
+    }
+
+    private fun resolveEffectiveClientIp(
+        socketRemoteIp: String,
+        headers: Map<String, String>,
+        isGatewayPort: Boolean
+    ): String {
+        val cleanSocketIp = socketRemoteIp.removePrefix("::ffff:").trim()
+        if (isGatewayPort && (cleanSocketIp == "127.0.0.1" || cleanSocketIp == "::1")) {
+            val cfIp = headers["cf-connecting-ip"]?.trim()?.takeIf { it.isNotEmpty() }
+            if (cfIp != null) return cfIp
+            val xff = headers["x-forwarded-for"]?.substringBefore(",")?.trim()?.takeIf { it.isNotEmpty() }
+            if (xff != null) return xff
+        }
+        return cleanSocketIp.ifEmpty { "unknown" }
+    }
+
+    private fun resolveAllowedControlPlaneOrigin(originHeader: String?, requestHost: String?): String? {
+        val raw = originHeader?.trim().orEmpty()
+        if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return null
+        val uri = runCatching { URL(raw) }.getOrNull() ?: return null
+        val scheme = uri.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        if (!uri.userInfo.isNullOrEmpty()) return null
+
+        val originHost = uri.host?.lowercase()?.trim().orEmpty()
+        if (originHost.isEmpty()) return null
+        val originPort = if (uri.port != -1) uri.port else if (scheme == "https") 443 else 80
+        val canonicalOrigin = buildString {
+            append(scheme).append("://").append(originHost)
+            val isDefaultPort = (scheme == "http" && originPort == 80) || (scheme == "https" && originPort == 443)
+            if (!isDefaultPort) append(":").append(originPort)
+        }
+
+        val lanIp = getDeviceLanIp().lowercase()
+        val reqHostOnly = requestHost?.trim()?.let {
+            if (it.startsWith("[")) it.substringBefore("]") + "]" else it.substringBefore(":")
+        }?.lowercase().orEmpty()
+
+        // Permitir orígenes LAN locales en :4000 o :8080 (http)
+        if (scheme == "http" && (originPort == port || originPort == GATEWAY_PORT)) {
+            if (originHost == "localhost" ||
+                originHost == "127.0.0.1" ||
+                originHost == "::1" ||
+                originHost == "[::1]" ||
+                originHost == lanIp ||
+                SecurityUtils.isPrivateOrLanIp(originHost) ||
+                (reqHostOnly.isNotEmpty() && originHost == reqHostOnly && SecurityUtils.isPrivateOrLanIp(reqHostOnly))
+            ) {
+                return canonicalOrigin
+            }
+        }
+
+        // Permitir dominio del túnel configurado únicamente si coincide con el túnel activo o customDomain y el acceso remoto está habilitado
+        if (scheme == "https" && isRemoteControlPlaneAllowed()) {
+            val savedDomain = prefs.getString("tunnel_custom_domain", "")
+                ?.trim()
+                ?.replace(Regex("^https?://", RegexOption.IGNORE_CASE), "")
+                ?.trimEnd('/')
+                ?.lowercase()
+                .orEmpty()
+            val activeTunnelHost = publicTunnelUrl?.let { runCatching { URL(it).host.lowercase() }.getOrNull() }.orEmpty()
+            if ((savedDomain.isNotEmpty() && originHost == savedDomain) ||
+                (activeTunnelHost.isNotEmpty() && originHost == activeTunnelHost)
+            ) {
+                return canonicalOrigin
+            }
+        }
+
+        return null
+    }
+
+    private fun sendControlPlaneCorsPreflightResponse(out: OutputStream, headers: Map<String, String>) {
+        val origin = headers["origin"]
+        if (!origin.isNullOrBlank()) {
+            val allowed = resolveAllowedControlPlaneOrigin(origin, headers["host"])
+            if (allowed == null) {
+                val resp = buildString {
+                    append("HTTP/1.1 403 Forbidden\r\n")
+                    append("Vary: Origin\r\n")
+                    append("X-Content-Type-Options: nosniff\r\n")
+                    append("X-Frame-Options: DENY\r\n")
+                    append("Cache-Control: no-store\r\n")
+                    append("Content-Length: 0\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(resp.toByteArray(Charsets.UTF_8))
+                return
+            }
+            val resp = buildString {
+                append("HTTP/1.1 204 No Content\r\n")
+                append("Access-Control-Allow-Origin: $allowed\r\n")
+                append("Vary: Origin\r\n")
+                append("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n")
+                append("Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n")
+                append("Access-Control-Max-Age: 600\r\n")
+                append("X-Content-Type-Options: nosniff\r\n")
+                append("Cache-Control: no-store\r\n")
+                append("Content-Length: 0\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            out.write(resp.toByteArray(Charsets.UTF_8))
+            return
+        }
+
+        val resp = buildString {
+            append("HTTP/1.1 204 No Content\r\n")
+            append("Vary: Origin\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Content-Length: 0\r\n")
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(resp.toByteArray(Charsets.UTF_8))
+    }
+
+    private fun sendDeployedAppCorsPreflightResponse(out: OutputStream) {
         val resp = buildString {
             append("HTTP/1.1 204 No Content\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
@@ -1671,9 +1846,14 @@ class EmbeddedControlPlaneServer(
     }
 
     private fun isControlPlaneApiPath(path: String): Boolean {
-        return path == "/api/auth/setup-status" ||
+        return path == "/health" ||
+            path == "/api/status" ||
+            path == "/api/v1/status" ||
+            path == "/api/auth/setup-status" ||
             path == "/api/auth/setup" ||
             path == "/api/auth/login" ||
+            path == "/api/auth/change-password" ||
+            path == "/api/auth/rotate-token" ||
             path == "/api/v1/auth/token" ||
             path == "/api/deploy/zip" ||
             path == "/api/v1/deploy/zip" ||
@@ -1684,6 +1864,8 @@ class EmbeddedControlPlaneServer(
             path.startsWith("/api/v1/tunnel/") ||
             path.startsWith("/api/v1/network/") ||
             path.startsWith("/api/v1/runtime/") ||
+            path.startsWith("/api/v1/system/") ||
+            path.startsWith("/api/v1/security/") ||
             path == "/api/v1/resources" ||
             path.startsWith("/api/v1/resources/")
     }
@@ -1737,11 +1919,11 @@ class EmbeddedControlPlaneServer(
             .put("watchdogState", wdState)
             .put("lastLog", lastLog)
             .put("message", msg)
-        sendJson(out, statusCode, json.toString())
+        sendJson(out, statusCode, json.toString(), isControlPlane = false)
     }
 
     // Atiende peticiones en el puerto 8080 (Gateway local y destino del Túnel Cloudflare).
-    // Enruta /_control/ y endpoints de administración al Control Plane y el resto a las apps subidas.
+    // Aisla /_control/* y APIs administrativas del tráfico público por túnel salvo opt-in explícito.
     private fun handleGatewayClient(socket: Socket) {
         socket.use { client ->
             client.soTimeout = 180_000
@@ -1776,8 +1958,25 @@ class EmbeddedControlPlaneServer(
                 }
             }
 
+            val isPublicTunnel = isPublicTunnelRequest(remoteIp, headers)
+            val isControlRequest = rawPath == "/_control" || rawPath.startsWith("/_control/") || isControlPlaneApiPath(rawPath)
+
             if (method.equals("OPTIONS", ignoreCase = true)) {
-                sendCorsPreflightResponse(out)
+                if (isControlRequest) {
+                    if (isPublicTunnel && !isRemoteControlPlaneAllowed()) {
+                        sendJson(
+                            out,
+                            403,
+                            JSONObject().put("error", "Acceso al Control Plane bloqueado desde el túnel público.").toString(),
+                            headers = headers,
+                            isControlPlane = true
+                        )
+                    } else {
+                        sendControlPlaneCorsPreflightResponse(out, headers)
+                    }
+                } else {
+                    sendDeployedAppCorsPreflightResponse(out)
+                }
                 runCatching { out.flush() }
                 return
             }
@@ -1787,9 +1986,25 @@ class EmbeddedControlPlaneServer(
                 out.flush()
             }
 
+            // Bloqueo estricto del Control Plane frente a tráfico entrante por Túnel Cloudflare por defecto
+            if (isControlRequest && isPublicTunnel && !isRemoteControlPlaneAllowed()) {
+                sendJson(
+                    out,
+                    403,
+                    JSONObject()
+                        .put("error", "Control Plane aislado: el acceso a /_control y /api/v1/* está deshabilitado por el túnel público. Administrá desde la red LAN (:4000) o habilitá el opt-in remoto.")
+                        .toString(),
+                    headers = headers,
+                    isControlPlane = true
+                )
+                runCatching { out.flush() }
+                runCatching { client.shutdownOutput() }
+                return
+            }
+
             // Redirigir /_control sin barra final a /_control/ para que las rutas relativas ./api/* funcionen siempre
             if (rawPath == "/_control") {
-                val redir = "HTTP/1.1 302 Found\r\nLocation: /_control/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                val redir = "HTTP/1.1 302 Found\r\nLocation: /_control/\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 out.write(redir.toByteArray(Charsets.UTF_8))
                 out.flush()
                 return
@@ -1801,10 +2016,22 @@ class EmbeddedControlPlaneServer(
                     rawPath.removePrefix("/_control").ifEmpty { "/" }
                 } else rawPath
 
-                if (stripped.startsWith("/api/")) {
+                if (stripped.startsWith("/api/") || stripped == "/health") {
                     val (body, uploadedFile) = readBodyAndMultipartIfPresent(input, contentLength, headers)
+                    val effectiveIp = resolveEffectiveClientIp(remoteIp, headers, isGatewayPort = true)
                     try {
-                        handleApiRequest(method, stripped, queryParams, body, uploadedFile, remoteIp, out)
+                        handleApiRequest(
+                            method = method,
+                            path = stripped,
+                            queryParams = queryParams,
+                            headers = headers,
+                            body = body,
+                            uploadedMultipartFile = uploadedFile,
+                            remoteIp = effectiveIp,
+                            isGatewayPort = true,
+                            isPublicTunnel = isPublicTunnel,
+                            out = out
+                        )
                     } finally {
                         uploadedFile?.delete()
                     }
@@ -1846,7 +2073,17 @@ class EmbeddedControlPlaneServer(
                 }
                 serveDeployedAppFile(appName, appPort, subPath, out)
             } else {
-                serveStaticAsset(rawPath, out)
+                // Nunca exponer el panel de Control Plane en la raíz / del Gateway cuando no hay app desplegada
+                val notConfiguredHtml = """
+                    <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>CajitaPaaS Gateway</title></head>
+                    <body style="background:#0d131a;color:#f5f9fc;font-family:system-ui,sans-serif;text-align:center;padding:3rem;">
+                      <h1 style="color:#00e5a3;">CajitaPaaS Gateway (:8080)</h1>
+                      <p>No hay ninguna aplicación pública configurada en <code>${rawPath.replace("<", "&lt;")}</code>.</p>
+                    </body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                val hdr = "HTTP/1.1 404 Not Found\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${notConfiguredHtml.size}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray(Charsets.UTF_8))
+                out.write(notConfiguredHtml)
             }
 
             runCatching { out.flush() }
@@ -1944,13 +2181,14 @@ class EmbeddedControlPlaneServer(
             return sendAppStatusJson(appName, appPort, out)
         }
 
-        val cleanRel = URLDecoder.decode(rawPath, "UTF-8").trimStart('/').ifEmpty { "index.html" }
-        var targetFile = File(appRootDir, cleanRel)
+        val cleanRel = runCatching { URLDecoder.decode(rawPath, "UTF-8") }.getOrDefault(rawPath)
+            .trimStart('/').ifEmpty { "index.html" }
+        var targetFile = SecurityUtils.safeResolveWithin(appRootDir, cleanRel, allowBaseDirSelf = true)
 
-        // Prevención de Path Traversal
-        if (!targetFile.canonicalPath.startsWith(appRootDir.canonicalPath)) {
+        // Prevención estricta de Path Traversal (+ File.separator y symlinks)
+        if (targetFile == null) {
             val forbidden = "403 Forbidden".toByteArray()
-            out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: ${forbidden.size}\r\n\r\n".toByteArray())
+            out.write("HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ${forbidden.size}\r\n\r\n".toByteArray())
             out.write(forbidden)
             return
         }
@@ -2175,7 +2413,7 @@ class EmbeddedControlPlaneServer(
             }
 
             if (method.equals("OPTIONS", ignoreCase = true)) {
-                sendCorsPreflightResponse(out)
+                sendControlPlaneCorsPreflightResponse(out, headers)
                 runCatching { out.flush() }
                 return
             }
@@ -2186,16 +2424,32 @@ class EmbeddedControlPlaneServer(
             }
 
             val (body, uploadedMultipartFile) = readBodyAndMultipartIfPresent(input, contentLength, headers)
+            val effectiveIp = resolveEffectiveClientIp(remoteIp, headers, isGatewayPort = false)
 
             try {
-                if (rawPath.startsWith("/api/")) {
-                    handleApiRequest(method, rawPath, queryParams, body, uploadedMultipartFile, remoteIp, out)
+                if (rawPath.startsWith("/api/") || rawPath == "/health") {
+                    handleApiRequest(
+                        method = method,
+                        path = rawPath,
+                        queryParams = queryParams,
+                        headers = headers,
+                        body = body,
+                        uploadedMultipartFile = uploadedMultipartFile,
+                        remoteIp = effectiveIp,
+                        isGatewayPort = false,
+                        isPublicTunnel = false,
+                        out = out
+                    )
                 } else if (rawPath.startsWith("/app/")) {
                     val afterApp = rawPath.removePrefix("/app/")
                     val appName = afterApp.substringBefore("/")
-                    val subPath = "/" + afterApp.substringAfter("/", "")
-                    val appPort = loadSavedProjects().optJSONObject(appName)?.optInt("activePort", 3001) ?: 3001
-                    serveDeployedAppFile(appName, appPort, subPath, out)
+                    if (!SecurityUtils.isValidAppName(appName)) {
+                        sendJson(out, 400, JSONObject().put("error", "Nombre de aplicación inválido.").toString(), headers = headers)
+                    } else {
+                        val subPath = "/" + afterApp.substringAfter("/", "")
+                        val appPort = loadSavedProjects().optJSONObject(appName)?.optInt("activePort", 3001) ?: 3001
+                        serveDeployedAppFile(appName, appPort, subPath, out)
+                    }
                 } else {
                     serveStaticAsset(rawPath, out)
                 }
@@ -2280,9 +2534,11 @@ class EmbeddedControlPlaneServer(
     }
 
     /**
-     * Extrae el contenido de un archivo `.ZIP` embebido dentro de un cuerpo `multipart/form-data`.
-     * Aislando primero el rango exacto `[PK\x03\x04 .. EOCD PK\x05\x06]` en un archivo `.zip` limpio,
-     * utiliza `java.util.zip.ZipFile` (nativo C++) que soporta descriptores EXT de Windows y archivos grandes.
+     * Extrae de forma segura un archivo `.ZIP` (desde un cuerpo `multipart/form-data` o un `.zip` directo)
+     * dentro de `targetDir` (que debe ser un directorio de staging limpio; NO borra datos existentes).
+     *
+     * Aplica validación estricta contra ZipSlip (`+ File.separator`), caracteres de control, symlinks
+     * y Zip Bombs (límite de entradas, tamaño total descomprimido y ratio de compresión).
      */
     private fun extractZipFromMultipartFile(multipartFile: File, targetDir: File): Int {
         if (!multipartFile.exists() || multipartFile.length() < 4) return 0
@@ -2318,33 +2574,53 @@ class EmbeddedControlPlaneServer(
                 }
             }
 
-            if (targetDir.exists()) {
-                targetDir.deleteRecursively()
-            }
             targetDir.mkdirs()
 
             var extractedCount = 0
+            var totalUncompressedBytes = 0L
+
             val extractedViaZipFile = runCatching {
                 ZipFile(cleanZipFile).use { zf ->
                     val buffer = ByteArray(16 * 1024)
                     val entries = zf.entries()
+                    var entryCounter = 0
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
+                        entryCounter++
+                        if (entryCounter > MAX_ZIP_ENTRIES) {
+                            throw SecurityException("ZIP rechazado: supera el máximo de $MAX_ZIP_ENTRIES entradas.")
+                        }
                         val entryName = entry.name.replace('\\', '/').trimStart('/')
                         if (entryName.isEmpty() || entryName.startsWith("__MACOSX")) continue
 
-                        val outFile = File(targetDir, entryName)
-                        if (!outFile.canonicalPath.startsWith(targetDir.canonicalPath)) continue
+                        val outFile = SecurityUtils.safeResolveWithin(targetDir, entryName)
+                            ?: throw SecurityException("Entrada inválida o intento de ZipSlip bloqueado: ${entry.name}")
+
+                        val declaredCompressed = entry.compressedSize
+                        if (entry.size > MAX_ZIP_UNCOMPRESSED_BYTES) {
+                            throw SecurityException("ZIP rechazado (posible Zip Bomb): entrada supera tamaño máximo.")
+                        }
 
                         if (entry.isDirectory) {
                             outFile.mkdirs()
                         } else {
                             outFile.parentFile?.mkdirs()
+                            var entryBytes = 0L
                             zf.getInputStream(entry).use { zis ->
                                 FileOutputStream(outFile).use { outStream ->
                                     while (true) {
                                         val len = zis.read(buffer)
                                         if (len <= 0) break
+                                        entryBytes += len
+                                        totalUncompressedBytes += len
+                                        if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+                                            throw SecurityException("ZIP rechazado (Zip Bomb): tamaño total descomprimido excede ${MAX_ZIP_UNCOMPRESSED_BYTES / (1024 * 1024)} MB.")
+                                        }
+                                        if (declaredCompressed > 0L && entryBytes > 1024L * 1024L &&
+                                            (entryBytes / declaredCompressed) > MAX_ZIP_COMPRESSION_RATIO
+                                        ) {
+                                            throw SecurityException("ZIP rechazado (Zip Bomb): ratio de compresión sospechoso en ${entry.name}.")
+                                        }
                                         outStream.write(buffer, 0, len)
                                     }
                                 }
@@ -2354,41 +2630,57 @@ class EmbeddedControlPlaneServer(
                     }
                 }
                 true
-            }.getOrDefault(false)
+            }.getOrElse { err ->
+                if (err is SecurityException) throw err
+                false
+            }
 
             if (!extractedViaZipFile || extractedCount == 0) {
+                extractedCount = 0
+                totalUncompressedBytes = 0L
                 FileInputStream(cleanZipFile).use { fis ->
                     ZipInputStream(BufferedInputStream(fis)).use { zis ->
                         val buffer = ByteArray(16 * 1024)
                         var guard = 0
-                        while (guard++ < 25_000) {
-                            val entry = runCatching { zis.nextEntry }.getOrNull() ?: break
+                        while (guard++ < MAX_ZIP_ENTRIES) {
+                            val entry = zis.nextEntry ?: break
                             val entryName = entry.name.replace('\\', '/').trimStart('/')
                             if (entryName.isNotEmpty() && !entryName.startsWith("__MACOSX")) {
-                                val outFile = File(targetDir, entryName)
-                                if (outFile.canonicalPath.startsWith(targetDir.canonicalPath)) {
-                                    if (entry.isDirectory) {
-                                        outFile.mkdirs()
-                                    } else {
-                                        outFile.parentFile?.mkdirs()
-                                        FileOutputStream(outFile).use { outStream ->
-                                            while (true) {
-                                                val len = runCatching { zis.read(buffer) }.getOrDefault(-1)
-                                                if (len <= 0) break
-                                                outStream.write(buffer, 0, len)
+                                val outFile = SecurityUtils.safeResolveWithin(targetDir, entryName)
+                                    ?: throw SecurityException("Entrada inválida o intento de ZipSlip bloqueado: ${entry.name}")
+                                if (entry.isDirectory) {
+                                    outFile.mkdirs()
+                                } else {
+                                    outFile.parentFile?.mkdirs()
+                                    var entryBytes = 0L
+                                    val declaredCompressed = entry.compressedSize
+                                    FileOutputStream(outFile).use { outStream ->
+                                        while (true) {
+                                            val len = zis.read(buffer)
+                                            if (len <= 0) break
+                                            entryBytes += len
+                                            totalUncompressedBytes += len
+                                            if (totalUncompressedBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+                                                throw SecurityException("ZIP rechazado (Zip Bomb): tamaño total excede límite.")
                                             }
+                                            if (declaredCompressed > 0L && entryBytes > 1024L * 1024L &&
+                                                (entryBytes / declaredCompressed) > MAX_ZIP_COMPRESSION_RATIO
+                                            ) {
+                                                throw SecurityException("ZIP rechazado (Zip Bomb): ratio de compresión sospechoso.")
+                                            }
+                                            outStream.write(buffer, 0, len)
                                         }
-                                        extractedCount++
                                     }
+                                    extractedCount++
                                 }
                             }
-                            if (runCatching { zis.closeEntry() }.isFailure) break
+                            zis.closeEntry()
                         }
                     }
                 }
             }
 
-            Log.i(TAG, "Archivo .ZIP descomprimido en ${targetDir.absolutePath} ($extractedCount archivos extraídos)")
+            Log.i(TAG, "Archivo .ZIP descomprimido de forma segura en ${targetDir.absolutePath} ($extractedCount archivos, ${totalUncompressedBytes / 1024} KB)")
             return extractedCount
         } finally {
             runCatching { cleanZipFile.delete() }
@@ -2508,75 +2800,326 @@ class EmbeddedControlPlaneServer(
         return map
     }
 
+    private fun checkAuthRateLimit(clientIp: String): Long {
+        val now = System.currentTimeMillis()
+        val bucket = authRateBuckets[clientIp] ?: return 0L
+        synchronized(bucket) {
+            if (bucket.blockedUntilMs > now) {
+                return ((bucket.blockedUntilMs - now + 999L) / 1000L).coerceAtLeast(1L)
+            }
+            if (now - bucket.windowStartMs > AUTH_WINDOW_MS) {
+                bucket.failures = 0
+                bucket.windowStartMs = now
+                bucket.blockedUntilMs = 0L
+            }
+            return 0L
+        }
+    }
+
+    private fun recordAuthFailure(clientIp: String): Long {
+        val now = System.currentTimeMillis()
+        val bucket = authRateBuckets.getOrPut(clientIp) { AuthRateBucket(windowStartMs = now) }
+        synchronized(bucket) {
+            if (now - bucket.windowStartMs > AUTH_WINDOW_MS) {
+                bucket.failures = 0
+                bucket.windowStartMs = now
+                bucket.blockedUntilMs = 0L
+            }
+            bucket.failures++
+            if (bucket.failures >= AUTH_MAX_FREE_ATTEMPTS) {
+                val shift = (bucket.failures - AUTH_MAX_FREE_ATTEMPTS).coerceAtMost(5)
+                val lockoutSec = minOf(900L, 30L * (1L shl shift))
+                bucket.blockedUntilMs = now + lockoutSec * 1000L
+                return lockoutSec
+            }
+            return 0L
+        }
+    }
+
+    private fun resetAuthRateLimit(clientIp: String) {
+        authRateBuckets.remove(clientIp)
+    }
+
     private fun handleApiRequest(
         method: String,
         path: String,
         queryParams: Map<String, String>,
+        headers: Map<String, String>,
         body: String,
         uploadedMultipartFile: File?,
         remoteIp: String,
+        isGatewayPort: Boolean,
+        isPublicTunnel: Boolean,
         out: OutputStream
     ) {
+        fun replyJson(status: Int, jsonStr: String, extraHeaders: Map<String, String> = emptyMap()) {
+            sendJson(out, status, jsonStr, headers = headers, isControlPlane = true, extraHeaders = extraHeaders)
+        }
+
         val isInitialized = prefs.getBoolean("initialized", false)
 
+        // ====================================================================
+        // ENDPOINTS PÚBLICOS (ÚNICAMENTE STATUS MÍNIMO, SETUP, LOGIN Y /health)
+        // ====================================================================
+        if (path == "/health" && method == "GET") {
+            return replyJson(200, JSONObject().put("status", "ok").toString())
+        }
+
         if (path == "/api/auth/setup-status" && method == "GET") {
-            val lanIp = getDeviceLanIp()
-            return sendJson(
-                out,
-                200,
-                JSONObject()
-                    .put("initialized", isInitialized)
-                    .put("lanIp", lanIp)
-                    .put("lanPort", port)
-                    .put("lanUrl", "http://$lanIp:$port")
-                    .toString()
-            )
+            return replyJson(200, JSONObject().put("initialized", isInitialized).toString())
         }
 
         if (path == "/api/auth/setup" && method == "POST") {
+            if (isPublicTunnel) {
+                return replyJson(403, JSONObject().put("error", "El onboarding inicial solo está permitido desde la red local (LAN).").toString())
+            }
+            val retryAfter = checkAuthRateLimit(remoteIp)
+            if (retryAfter > 0L) {
+                return replyJson(
+                    429,
+                    JSONObject().put("error", "Demasiados intentos. Reintentá en ${retryAfter}s.").toString(),
+                    extraHeaders = mapOf("Retry-After" to retryAfter.toString())
+                )
+            }
             if (isInitialized) {
-                return sendJson(out, 400, JSONObject().put("error", "La contraseña ya fue configurada.").toString())
+                recordAuthFailure(remoteIp)
+                return replyJson(400, JSONObject().put("error", "La contraseña ya fue configurada.").toString())
             }
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             val pass = json.optString("password", "").trim()
             if (pass.length < 6) {
-                return sendJson(out, 400, JSONObject().put("error", "Mínimo 6 caracteres.").toString())
+                recordAuthFailure(remoteIp)
+                return replyJson(400, JSONObject().put("error", "Mínimo 6 caracteres.").toString())
             }
-            val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
-            val hash = sha256("$salt:$pass")
-            val token = ByteArray(24).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
+
+            val pbkdf2Hash = SecurityUtils.hashPasswordPbkdf2(pass)
+            SecurityUtils.rotateTokenEpoch(prefs, rotateSecret = true)
+            val (signedToken, expiresIn) = SecurityUtils.issueSignedToken(prefs)
 
             prefs.edit()
                 .putBoolean("initialized", true)
-                .putString("salt", salt)
-                .putString("hash", hash)
-                .putString("token", token)
+                .remove("salt")
+                .remove("token")
+                .putString("hash", pbkdf2Hash)
                 .putString("db_custom_pass", pass)
-                .apply()
+                .commit()
 
+            resetAuthRateLimit(remoteIp)
             executor.execute {
                 runCatching { dbEngine.syncAdminUserCredentials() }
             }
 
-            return sendJson(out, 201, JSONObject().put("token", token).toString())
+            return replyJson(
+                201,
+                JSONObject()
+                    .put("token", signedToken)
+                    .put("expiresIn", expiresIn)
+                    .toString()
+            )
         }
 
         if ((path == "/api/auth/login" || path == "/api/v1/auth/token") && method == "POST") {
-            val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
-            val pass = json.optString("password", json.optString("apiKey", "")).trim()
-            val salt = prefs.getString("salt", "") ?: ""
-            val expectedHash = prefs.getString("hash", "") ?: ""
-            if (expectedHash.isNotEmpty() && sha256("$salt:$pass") == expectedHash) {
-                val token = prefs.getString("token", "cps-token") ?: "cps-token"
-                return sendJson(out, 200, JSONObject().put("token", token).toString())
+            val retryAfter = checkAuthRateLimit(remoteIp)
+            if (retryAfter > 0L) {
+                return replyJson(
+                    429,
+                    JSONObject().put("error", "Demasiados intentos fallidos. Bloqueo temporal activo por ${retryAfter}s.").toString(),
+                    extraHeaders = mapOf("Retry-After" to retryAfter.toString())
+                )
             }
-            return sendJson(out, 401, JSONObject().put("error", "Contraseña incorrecta.").toString())
+            if (!isInitialized) {
+                return replyJson(400, JSONObject().put("error", "Primero configurá la contraseña inicial.").toString())
+            }
+
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
+            val headerApiKey = headers["x-api-key"]?.trim().orEmpty()
+            val pass = json.optString("password", json.optString("apiKey", headerApiKey)).trim()
+            val legacySalt = prefs.getString("salt", "") ?: ""
+            val expectedHash = prefs.getString("hash", "") ?: ""
+
+            val (valid, needsUpgrade) = SecurityUtils.verifyPassword(pass, expectedHash, legacySalt)
+            if (valid) {
+                resetAuthRateLimit(remoteIp)
+                if (needsUpgrade) {
+                    val upgradedHash = SecurityUtils.hashPasswordPbkdf2(pass)
+                    prefs.edit()
+                        .putString("hash", upgradedHash)
+                        .remove("salt")
+                        .remove("token")
+                        .commit()
+                }
+                val (signedToken, expiresIn) = SecurityUtils.issueSignedToken(prefs)
+                return replyJson(
+                    200,
+                    JSONObject()
+                        .put("token", signedToken)
+                        .put("expiresIn", expiresIn)
+                        .toString()
+                )
+            }
+
+            val lockoutSec = recordAuthFailure(remoteIp)
+            if (lockoutSec > 0L) {
+                return replyJson(
+                    429,
+                    JSONObject().put("error", "Demasiados intentos fallidos. Bloqueo temporal activo por ${lockoutSec}s.").toString(),
+                    extraHeaders = mapOf("Retry-After" to lockoutSec.toString())
+                )
+            }
+            return replyJson(401, JSONObject().put("error", "Contraseña incorrecta.").toString())
+        }
+
+        // ====================================================================
+        // BARRERA OBLIGATORIA DE AUTENTICACIÓN BEARER (TIEMPO CONSTANTE + HMAC)
+        // ====================================================================
+        val authHeader = headers["authorization"]?.trim().orEmpty()
+        val bearerToken = if (authHeader.startsWith("Bearer ", ignoreCase = true)) {
+            authHeader.substring(7).trim()
+        } else ""
+        val verifiedClaims = SecurityUtils.verifySignedToken(bearerToken, prefs)
+        if (verifiedClaims == null) {
+            return replyJson(
+                401,
+                JSONObject().put("error", "No autorizado. Se requiere token Bearer válido.").toString()
+            )
+        }
+
+        // ====================================================================
+        // SEGURIDAD DE SESIÓN, ROTACIÓN DE TOKENS Y AISLAMIENTO DEL TÚNEL
+        // ====================================================================
+        if (path == "/api/auth/change-password" && method == "POST") {
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
+            val currentPass = json.optString("currentPassword", "").trim()
+            val newPass = json.optString("newPassword", "").trim()
+            if (newPass.length < 6) {
+                return replyJson(400, JSONObject().put("error", "La nueva contraseña debe tener al menos 6 caracteres.").toString())
+            }
+            val expectedHash = prefs.getString("hash", "") ?: ""
+            val legacySalt = prefs.getString("salt", "") ?: ""
+            val (valid, _) = SecurityUtils.verifyPassword(currentPass, expectedHash, legacySalt)
+            if (!valid) {
+                return replyJson(401, JSONObject().put("error", "La contraseña actual es incorrecta.").toString())
+            }
+            val newHash = SecurityUtils.hashPasswordPbkdf2(newPass)
+            SecurityUtils.rotateTokenEpoch(prefs, rotateSecret = true)
+            prefs.edit()
+                .putString("hash", newHash)
+                .remove("salt")
+                .remove("token")
+                .apply()
+            val (newToken, expiresIn) = SecurityUtils.issueSignedToken(prefs)
+            return replyJson(
+                200,
+                JSONObject()
+                    .put("message", "Contraseña actualizada y sesiones anteriores invalidadas.")
+                    .put("token", newToken)
+                    .put("expiresIn", expiresIn)
+                    .toString()
+            )
+        }
+
+        if (path == "/api/auth/rotate-token" && method == "POST") {
+            SecurityUtils.rotateTokenEpoch(prefs, rotateSecret = true)
+            val (newToken, expiresIn) = SecurityUtils.issueSignedToken(prefs)
+            return replyJson(
+                200,
+                JSONObject()
+                    .put("message", "Sesiones anteriores revocadas. Nuevo token emitido.")
+                    .put("token", newToken)
+                    .put("expiresIn", expiresIn)
+                    .toString()
+            )
+        }
+
+        if (path == "/api/v1/security/remote-access" && method == "GET") {
+            return replyJson(
+                200,
+                JSONObject()
+                    .put("allowRemoteControlPlane", isRemoteControlPlaneAllowed())
+                    .toString()
+            )
+        }
+
+        if (path == "/api/v1/security/remote-access" && method == "POST") {
+            if (isPublicTunnel) {
+                return replyJson(403, JSONObject().put("error", "Solo podés cambiar el acceso remoto desde la red local LAN (:4000).").toString())
+            }
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
+            val allow = json.optBoolean("allowRemoteControlPlane", false)
+            prefs.edit().putBoolean(PREF_REMOTE_CONTROL_OPT_IN, allow).commit()
+            return replyJson(
+                200,
+                JSONObject()
+                    .put("allowRemoteControlPlane", allow)
+                    .put(
+                        "message",
+                        if (allow) "Acceso remoto a /_control/ por túnel Cloudflare HABILITADO (protegido con Bearer + rate-limit)."
+                        else "Control Plane aislado únicamente en LAN (:4000)."
+                    )
+                    .toString()
+            )
+        }
+
+        // ====================================================================
+        // SISTEMA OTA (ACTUALIZACIÓN APK IN-APP) Y BACKUP/RESTORE COMPLETO
+        // ====================================================================
+        if (path == "/api/v1/system/info" && method == "GET") {
+            return replyJson(200, appSelfUpdater.getCurrentSystemInfo().toString())
+        }
+
+        if (path == "/api/v1/system/update/check" && method == "GET") {
+            return try {
+                val manifestUrl = queryParams["manifestUrl"]
+                val result = appSelfUpdater.checkForUpdate(manifestUrl)
+                replyJson(200, result.toString())
+            } catch (e: Exception) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Error consultando actualizaciones OTA.").toString())
+            }
+        }
+
+        if (path == "/api/v1/system/update/download-install" && method == "POST") {
+            return try {
+                val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
+                val manifestUrl = json.optString("manifestUrl", "").trim().ifEmpty { null }
+                val result = appSelfUpdater.downloadAndInstallUpdate(manifestUrl)
+                replyJson(200, result.toString())
+            } catch (e: SecurityException) {
+                replyJson(422, JSONObject().put("error", e.message ?: "Fallo de verificación de integridad SHA-256.").toString())
+            } catch (e: Exception) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Error descargando o instalando actualización OTA.").toString())
+            }
+        }
+
+        if (path == "/api/v1/system/backup/export" && method == "GET") {
+            return try {
+                val backupFile = exportSystemBackupZip()
+                try {
+                    sendBinaryFileDownload(out, backupFile, backupFile.name, "application/zip", headers)
+                } finally {
+                    runCatching { backupFile.delete() }
+                }
+            } catch (e: Exception) {
+                replyJson(500, JSONObject().put("error", e.message ?: "Error generando backup completo.").toString())
+            }
+        }
+
+        if (path == "/api/v1/system/backup/import" && method == "POST") {
+            if (uploadedMultipartFile == null || !uploadedMultipartFile.exists()) {
+                return replyJson(400, JSONObject().put("error", "Archivo .ZIP de backup requerido.").toString())
+            }
+            return try {
+                val result = importSystemBackupZip(uploadedMultipartFile)
+                replyJson(200, result.toString())
+            } catch (e: SecurityException) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Archivo de backup rechazado por seguridad.").toString())
+            } catch (e: Exception) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Error restaurando backup.").toString())
+            }
         }
 
         if (path == "/api/status" || path == "/api/v1/status") {
             val lanIp = getDeviceLanIp()
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("system", "CPS (CajitaPaaS Android APK)")
@@ -2649,8 +3192,7 @@ class EmbeddedControlPlaneServer(
                 )
             }
 
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("activeSlots", activeSlots)
@@ -2665,7 +3207,9 @@ class EmbeddedControlPlaneServer(
         // Consola de Logs en Vivo por App
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/logs") && method == "GET") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/logs").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val projectsObj = loadSavedProjects()
             val appInfo = projectsObj.optJSONObject(appName)
             val appPort = appInfo?.optInt("activePort", 3001) ?: 3001
@@ -2682,8 +3226,7 @@ class EmbeddedControlPlaneServer(
                     }
                 }
             }
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("appName", appName)
@@ -2699,27 +3242,30 @@ class EmbeddedControlPlaneServer(
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/logs/clear") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/logs/clear").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             appLogLines[appName]?.let { deque ->
                 synchronized(deque) { deque.clear() }
             }
             appNodeLogs.remove(appName)
             appendAppLog(appName, "[CPS-Console] 🧹 Consola limpiada por el usuario.")
-            return sendJson(out, 200, JSONObject().put("status", "success").toString())
+            return replyJson(200, JSONObject().put("status", "success").toString())
         }
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/restart") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/restart").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val projectsObj = loadSavedProjects()
             val appInfo = projectsObj.optJSONObject(appName)
-                ?: return sendJson(out, 404, JSONObject().put("error", "Proyecto no encontrado").toString())
+                ?: return replyJson(404, JSONObject().put("error", "Proyecto no encontrado").toString())
             val appPort = appInfo.optInt("activePort", 3001)
             appRestartCounts[appName] = 0
             appendAppLog(appName, "[CPS-Control] 🔄 Reinicio manual solicitado por el usuario...")
             startDedicatedAppServer(appName, appPort)
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("status", "success")
@@ -2731,32 +3277,40 @@ class EmbeddedControlPlaneServer(
         // Editor Visual de Variables de Entorno (.env) por App
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/env") && method == "GET") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/env").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
-            return sendJson(out, 200, getAppEnvJson(appName).toString())
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
+            return replyJson(200, getAppEnvJson(appName).toString())
         }
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/env") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/env").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             return try {
                 val res = saveAppEnvJson(appName, json)
-                sendJson(out, 200, res.toString())
+                replyJson(200, res.toString())
             } catch (e: Exception) {
-                sendJson(out, 400, JSONObject().put("error", e.message ?: "Error guardando variables .env").toString())
+                replyJson(400, JSONObject().put("error", e.message ?: "Error guardando variables .env").toString())
             }
         }
 
         // Escaneo e Instalación Autorizada de Dependencias NPM
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/dependencies") && method == "GET") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/dependencies").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
-            return sendJson(out, 200, inspectAppDependencies(appName).toString())
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
+            return replyJson(200, inspectAppDependencies(appName).toString())
         }
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/dependencies/install") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/dependencies/install").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             val customPkgs = mutableListOf<String>()
             val arr = json.optJSONArray("packages")
@@ -2768,20 +3322,24 @@ class EmbeddedControlPlaneServer(
             }
             return try {
                 val result = installNpmPackagesToSharedStore(appName, customPkgs.takeIf { it.isNotEmpty() })
-                sendJson(out, 200, result.toString())
+                replyJson(200, result.toString())
             } catch (e: Exception) {
-                sendJson(out, 400, JSONObject().put("error", e.message ?: "Error instalando dependencias").toString())
+                replyJson(400, JSONObject().put("error", e.message ?: "Error instalando dependencias").toString())
             }
         }
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/database") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/database").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
-            val newDb = json.optString("database", json.optString("dbName", "")).trim()
+            val rawDb = json.optString("database", json.optString("dbName", "")).trim()
+            val newDb = runCatching { SecurityUtils.requireValidSqlIdentifier(rawDb, "base de datos") }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de base de datos inválido.").toString())
             val projectsObj = loadSavedProjects()
             val appInfo = projectsObj.optJSONObject(appName)
-            if (appInfo != null && newDb.isNotEmpty()) {
+            if (appInfo != null) {
                 runCatching { dbEngine.createDatabase(newDb, null, null) }
                 appInfo.put("dbName", newDb)
                 projectsObj.put(appName, appInfo)
@@ -2790,8 +3348,7 @@ class EmbeddedControlPlaneServer(
                 val port = appInfo.optInt("activePort", 3001)
                 appendAppLog(appName, "[CPS-DB] 🗄️ Base de datos cambiada en caliente a '$newDb'. Reiniciando proceso...")
                 startDedicatedAppServer(appName, port)
-                return sendJson(
-                    out,
+                return replyJson(
                     200,
                     JSONObject()
                         .put("status", "success")
@@ -2800,15 +3357,17 @@ class EmbeddedControlPlaneServer(
                         .toString()
                 )
             }
-            return sendJson(out, 400, JSONObject().put("error", "No se encontró el servicio o nombre de base inválido").toString())
+            return replyJson(400, JSONObject().put("error", "No se encontró el servicio").toString())
         }
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/route") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/route").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val projectsObj = loadSavedProjects()
             val appInfo = projectsObj.optJSONObject(appName)
-                ?: return sendJson(out, 404, JSONObject().put("error", "Aplicación '$appName' no encontrada.").toString())
+                ?: return replyJson(404, JSONObject().put("error", "Aplicación '$appName' no encontrada.").toString())
 
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             val rawRoute = json.optString("routePath", "").trim()
@@ -2817,7 +3376,7 @@ class EmbeddedControlPlaneServer(
             val normalizedRoute = try {
                 normalizeRoutePathList(rawRoute, defaultRoute)
             } catch (e: IllegalArgumentException) {
-                return sendJson(out, 400, JSONObject().put("error", e.message ?: "Ruta web pública inválida.").toString())
+                return replyJson(400, JSONObject().put("error", e.message ?: "Ruta web pública inválida.").toString())
             }
 
             val lanIp = getDeviceLanIp()
@@ -2836,8 +3395,7 @@ class EmbeddedControlPlaneServer(
             saveProjects(projectsObj)
 
             appendAppLog(appName, "[CPS-Route] 🛣️ Ruta Web Pública actualizada a '$normalizedRoute' (Gateway :$GATEWAY_PORT).")
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("status", "success")
@@ -2851,9 +3409,11 @@ class EmbeddedControlPlaneServer(
 
         if (path.startsWith("/api/v1/projects/") && method == "DELETE") {
             val rawName = path.removePrefix("/api/v1/projects/").trim()
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             stopDedicatedAppServer(appName)
-            File(deployedAppsBaseDir, appName).deleteRecursively()
+            SecurityUtils.safeResolveWithin(deployedAppsBaseDir, appName)?.deleteRecursively()
             appLogLines.remove(appName)
             appNodeLogs.remove(appName)
             appRestartCounts.remove(appName)
@@ -2862,8 +3422,7 @@ class EmbeddedControlPlaneServer(
             val projectsObj = loadSavedProjects()
             projectsObj.remove(appName)
             saveProjects(projectsObj)
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject().put("message", "Proyecto '$appName' eliminado correctamente.").toString()
             )
@@ -2871,7 +3430,7 @@ class EmbeddedControlPlaneServer(
 
         // Configuración de Modo Experto (Límite de RAM por App, Watchdog, Buffer InnoDB)
         if (path == "/api/v1/runtime/expert-config" && method == "GET") {
-            return sendJson(out, 200, buildExpertConfigJson().toString())
+            return replyJson(200, buildExpertConfigJson().toString())
         }
 
         if (path == "/api/v1/runtime/expert-config" && method == "POST") {
@@ -2921,8 +3480,7 @@ class EmbeddedControlPlaneServer(
                 }
             }
 
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("status", "success")
@@ -2934,15 +3492,17 @@ class EmbeddedControlPlaneServer(
 
         // Monitor y Gestor de Recursos del Sistema y por Aplicación
         if (path == "/api/v1/resources" && method == "GET") {
-            return sendJson(out, 200, buildResourcesSnapshotJson().toString())
+            return replyJson(200, buildResourcesSnapshotJson().toString())
         }
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/resources") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/resources").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val projectsObj = loadSavedProjects()
             val appInfo = projectsObj.optJSONObject(appName)
-                ?: return sendJson(out, 404, JSONObject().put("error", "Aplicación '$appName' no encontrada.").toString())
+                ?: return replyJson(404, JSONObject().put("error", "Aplicación '$appName' no encontrada.").toString())
 
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             val cpuCoresMax = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
@@ -2990,8 +3550,7 @@ class EmbeddedControlPlaneServer(
                 startDedicatedAppServer(appName, appPort)
             }
 
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("status", "success")
@@ -3003,10 +3562,12 @@ class EmbeddedControlPlaneServer(
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/resources/toggle") && method == "POST") {
             val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/resources/toggle").trim('/')
-            val appName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
             val projectsObj = loadSavedProjects()
             val appInfo = projectsObj.optJSONObject(appName)
-                ?: return sendJson(out, 404, JSONObject().put("error", "Aplicación '$appName' no encontrada.").toString())
+                ?: return replyJson(404, JSONObject().put("error", "Aplicación '$appName' no encontrada.").toString())
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             val active = json.optBoolean("active", true)
             val appPort = appInfo.optInt("activePort", 3001)
@@ -3025,8 +3586,7 @@ class EmbeddedControlPlaneServer(
                 appendAppLog(appName, "[CPS-Resources] ⏸️ Proceso pausado por el usuario para liberar RAM y CPU.")
             }
 
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("status", "success")
@@ -3037,159 +3597,70 @@ class EmbeddedControlPlaneServer(
         }
 
         if ((path == "/api/deploy/zip" || path == "/api/v1/deploy/zip" || path == "/api/v1/deploy/git") && method == "POST") {
-            val appName: String
+            val isGitDeploy = path.endsWith("/git")
+            val rawAppName: String
             val appRole: String
             val rawRoutePath: String
             val dbName: String
+            val deployMode: String
+            val preservePathsRaw: String
+            val gitRepoUrl: String
+            val gitBranch: String
 
-            if (path.endsWith("/git")) {
+            if (isGitDeploy) {
                 val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
-                appName = sanitizeSlug(json.optString("appName", queryParams["appName"] ?: "mi-app"))
+                rawAppName = json.optString("appName", queryParams["appName"] ?: "mi-app")
                 appRole = json.optString("appRole", queryParams["appRole"] ?: "backend")
                 rawRoutePath = json.optString("routePath", queryParams["routePath"] ?: if (appRole == "frontend") "/" else "/api/*")
                 dbName = json.optString("dbName", json.optString("database", queryParams["dbName"] ?: "")).trim()
+                deployMode = json.optString("deployMode", queryParams["deployMode"] ?: "update").trim().lowercase()
+                preservePathsRaw = json.optString("preservePaths", queryParams["preservePaths"] ?: "").trim()
+                gitRepoUrl = json.optString("repoUrl", "").trim()
+                gitBranch = json.optString("branch", "main").trim().ifEmpty { "main" }
             } else {
-                appName = sanitizeSlug(queryParams["appName"] ?: extractMultipartField(body, "appName") ?: "mi-app")
+                rawAppName = queryParams["appName"] ?: extractMultipartField(body, "appName") ?: "mi-app"
                 appRole = queryParams["appRole"] ?: extractMultipartField(body, "appRole") ?: "frontend"
                 rawRoutePath = queryParams["routePath"] ?: extractMultipartField(body, "routePath") ?: "/"
                 dbName = (queryParams["dbName"] ?: queryParams["database"] ?: extractMultipartField(body, "dbName") ?: extractMultipartField(body, "database") ?: "").trim()
+                deployMode = (queryParams["deployMode"] ?: extractMultipartField(body, "deployMode") ?: "update").trim().lowercase()
+                preservePathsRaw = (queryParams["preservePaths"] ?: extractMultipartField(body, "preservePaths") ?: "").trim()
+                gitRepoUrl = ""
+                gitBranch = "main"
+            }
+
+            val appName = sanitizeSlug(rawAppName)
+            if (!SecurityUtils.isValidAppName(appName)) {
+                return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido. Usá [a-z0-9-] (2 a 32 caracteres).").toString())
             }
 
             val defaultRoleRoute = if (appRole == "backend") "/api/*" else "/"
             val routePath = try {
                 normalizeRoutePathList(rawRoutePath, defaultRoleRoute)
             } catch (e: IllegalArgumentException) {
-                return sendJson(out, 400, JSONObject().put("error", e.message ?: "Ruta web pública inválida.").toString())
+                return replyJson(400, JSONObject().put("error", e.message ?: "Ruta web pública inválida.").toString())
             }
 
-            val projectsObj = loadSavedProjects()
-            val existing = projectsObj.optJSONObject(appName)
-
-            // Asignar un puerto libre exclusivo para esta app (3001, 3003, 3005...)
-            val usedPorts = mutableSetOf<Int>()
-            val k = projectsObj.keys()
-            while (k.hasNext()) {
-                val key = k.next()
-                if (key != appName) {
-                    usedPorts.add(projectsObj.optJSONObject(key)?.optInt("activePort", 0) ?: 0)
-                }
-            }
-            var candidatePort = existing?.optInt("activePort", 3001) ?: 3001
-            while (usedPorts.contains(candidatePort)) {
-                candidatePort += 2
-            }
-
-            val nextColor = if (existing?.optString("activeColor") == "blue") "green" else "blue"
-            val appTargetDir = File(deployedAppsBaseDir, appName)
-
-            // Extraer el .ZIP subido a disco
-            var filesExtracted = 0
-            if (uploadedMultipartFile != null && uploadedMultipartFile.exists()) {
-                filesExtracted = runCatching {
-                    extractZipFromMultipartFile(uploadedMultipartFile, appTargetDir)
-                }.getOrDefault(0)
-            }
-
-            // Si aún no había archivos (ej. deploy git simulado), crear un index.html base
-            if (!appTargetDir.exists() || (appTargetDir.listFiles()?.size ?: 0) == 0) {
-                appTargetDir.mkdirs()
-                File(appTargetDir, "index.html").writeText(
-                    """
-                    <!DOCTYPE html>
-                    <html lang="es">
-                    <head><meta charset="UTF-8"><title>$appName · CajitaPaaS</title></head>
-                    <body style="background:#0d131a;color:#f5f9fc;font-family:sans-serif;text-align:center;padding:3rem;">
-                      <h1 style="color:#00e5a3;">🚀 $appName está Online</h1>
-                      <p>Desplegado con éxito en CajitaPaaS (Puerto :$candidatePort · Ruta: $routePath)</p>
-                    </body>
-                    </html>
-                    """.trimIndent()
-                )
-            }
-
-            // Si el usuario especificó dbName en el formulario de subida, sincronizarlo con el .env del proyecto
-            if (dbName.isNotEmpty()) {
-                syncDbNameToAppEnvFile(appName, dbName)
-            }
-            val envVarsFromZip = readEnvMapFromAppName(appName)
-            val envDetectedDb = envVarsFromZip["DB_NAME"]?.takeIf { it.isNotBlank() }
-                ?: envVarsFromZip["DB_DATABASE"]?.takeIf { it.isNotBlank() }
-                ?: envVarsFromZip["DATABASE"]?.takeIf { it.isNotBlank() }
-
-            val lanIp = getDeviceLanIp()
-            val cleanRoute = extractPrimaryRoutePrefix(routePath, "/")
-            val primaryUrl = if (appRole == "frontend" || appRole == "fullstack") {
-                "http://$lanIp:$GATEWAY_PORT$cleanRoute"
-            } else {
-                "http://$lanIp:$candidatePort"
-            }
-            val slotInfo = JSONObject()
-                .put("appRole", appRole)
-                .put("routePath", routePath)
-                .put("activeColor", nextColor)
-                .put("activePort", candidatePort)
-                .put("filesExtracted", filesExtracted)
-                .put("appUrl", primaryUrl)
-                .put("directPortUrl", "http://$lanIp:$candidatePort")
-                .put("gatewayUrl", "http://$lanIp:$GATEWAY_PORT$cleanRoute")
-                .put("pid", 4200 + (projectsObj.length() * 17))
-                .put("memoryMb", if (appRole == "frontend") 38 else 54)
-
-            for (resKey in listOf("maxRamMb", "cpuCoresLimit", "cpuPriorityNice", "workerThreads", "maxDiskMb")) {
-                if (existing?.has(resKey) == true) {
-                    slotInfo.put(resKey, existing.optInt(resKey))
-                }
-            }
-
-            val effectiveAppDb = when {
-                dbName.isNotEmpty() -> dbName
-                !envDetectedDb.isNullOrBlank() -> envDetectedDb
-                else -> existing?.optString("dbName") ?: ""
-            }
-            if (effectiveAppDb.isNotEmpty()) {
-                slotInfo.put("dbName", effectiveAppDb)
-            }
-
-            projectsObj.put(appName, slotInfo)
-            saveProjects(projectsObj)
-
-            // Escanear dependencias del package.json antes de arrancar para avisar al usuario si faltan paquetes
-            val depReport = inspectAppDependencies(appName)
-            val missingArr = depReport.optJSONArray("missing") ?: JSONArray()
-            if (missingArr.length() > 0) {
-                val missingNames = (0 until missingArr.length()).mapNotNull {
-                    missingArr.optJSONObject(it)?.optString("name")
-                }
-                appendAppLog(
-                    appName,
-                    "[CPS-Dependencies] ⚠️ Se detectaron ${missingNames.size} dependencias pendientes de autorización: ${missingNames.joinToString(", ")}"
-                )
-            }
-
-            // Levantar el servidor HTTP real en el puerto asignado (ej. :3001)
-            startDedicatedAppServer(appName, candidatePort)
-
-            val deployPayload = JSONObject(slotInfo.toString())
-                .put("appName", appName)
-                .put("missingDependencies", missingArr)
-                .put("dependencyReport", depReport)
-
-            return sendJson(
-                out,
-                200,
-                JSONObject()
-                    .put("status", "success")
-                    .put("message", "¡Sistema actualizado con éxito!")
-                    .put("deployment", deployPayload)
-                    .toString()
+            val safeDeployMode = if (deployMode == "clean") "clean" else "update"
+            val (statusCode, responseObj) = deployAppAtomically(
+                appName = appName,
+                appRole = appRole,
+                routePath = routePath,
+                dbName = dbName,
+                deployMode = safeDeployMode,
+                preservePathsRaw = preservePathsRaw,
+                uploadedMultipartFile = uploadedMultipartFile,
+                isGitDeploy = isGitDeploy,
+                gitRepoUrl = gitRepoUrl,
+                gitBranch = gitBranch
             )
+            return replyJson(statusCode, responseObj.toString())
         }
 
         // ====================================================================
         // ESTADO Y CONFIGURACIÓN DEL TÚNEL CLOUDFLARE + RED INTERNA (IP:PUERTO)
         // ====================================================================
         if (path == "/api/v1/tunnel/status" && method == "GET") {
-            return sendJson(out, 200, buildTunnelStatusJson().toString())
+            return replyJson(200, buildTunnelStatusJson().toString())
         }
 
         if (path == "/api/v1/tunnel/toggle" && method == "POST") {
@@ -3204,8 +3675,7 @@ class EmbeddedControlPlaneServer(
             onTunnelRestartRequested?.invoke(mode, token, customDomain)
 
             val tunnelObj = buildTunnelStatusJson()
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put(
@@ -3234,7 +3704,7 @@ class EmbeddedControlPlaneServer(
                 .let { if (it == "quic") "quic" else "http2" }
 
             if (mode == "token" && effectiveToken.isEmpty()) {
-                return sendJson(out, 400, JSONObject().put("error", "Debes pegar el Token del túnel de Cloudflare.").toString())
+                return replyJson(400, JSONObject().put("error", "Debes pegar el Token del túnel de Cloudflare.").toString())
             }
 
             prefs.edit()
@@ -3249,8 +3719,7 @@ class EmbeddedControlPlaneServer(
             onTunnelRestartRequested?.invoke(mode, effectiveToken, cleanDomain)
 
             val tunnelObj = buildTunnelStatusJson()
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put("message", "Configuración de túnel actualizada.")
@@ -3265,7 +3734,7 @@ class EmbeddedControlPlaneServer(
         if (path == "/api/v1/db/bridge/status" || path == "/api/v1/db/bridge/heartbeat") {
             val bridgeJson = buildBridgeJson()
             bridgeJson.put("bridge", buildBridgeJson())
-            return sendJson(out, 200, bridgeJson.toString())
+            return replyJson(200, bridgeJson.toString())
         }
 
         if (path == "/api/v1/db/bridge/toggle" && method == "POST") {
@@ -3285,23 +3754,27 @@ class EmbeddedControlPlaneServer(
                     if (enabled) "Modo PC (DBeaver) activado en ${getDeviceLanIp()}:${EmbeddedDatabaseEngine.STANDARD_PORT}"
                     else "Modo PC (DBeaver) desactivado."
                 )
-            return sendJson(out, 200, response.toString())
+            return replyJson(200, response.toString())
         }
 
         if (path == "/api/v1/db/databases" && method == "GET") {
-            return sendJson(out, 200, JSONObject().put("databases", dbEngine.listDatabasesJson()).toString())
+            return replyJson(200, JSONObject().put("databases", dbEngine.listDatabasesJson()).toString())
         }
 
         if (path == "/api/v1/db/databases" && method == "POST") {
             val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
             val dbName = json.optString("dbName", "").trim()
             if (dbName.isEmpty()) {
-                return sendJson(out, 400, JSONObject().put("error", "El nombre de la base de datos es obligatorio.").toString())
+                return replyJson(400, JSONObject().put("error", "El nombre de la base de datos es obligatorio.").toString())
             }
             val appUser = json.optString("appUser", "").trim().ifEmpty { null }
             val appPass = json.optString("appPassword", "").ifEmpty { null }
-            val result = dbEngine.createDatabase(dbName, appUser, appPass)
-            return sendJson(out, 201, result.toString())
+            return try {
+                val result = dbEngine.createDatabase(dbName, appUser, appPass)
+                replyJson(201, result.toString())
+            } catch (e: Exception) {
+                replyJson(400, JSONObject().put("error", e.message ?: "Error creando base de datos").toString())
+            }
         }
 
         if (path == "/api/v1/db/query" && method == "POST") {
@@ -3309,13 +3782,13 @@ class EmbeddedControlPlaneServer(
             val database = json.optString("database", EmbeddedDatabaseEngine.DEFAULT_DB_NAME)
             val sql = json.optString("sql", "").trim()
             if (sql.isEmpty()) {
-                return sendJson(out, 400, JSONObject().put("error", "La consulta SQL no puede estar vacía.").toString())
+                return replyJson(400, JSONObject().put("error", "La consulta SQL no puede estar vacía.").toString())
             }
             return try {
                 val res = dbEngine.executeSqlJson(database, sql)
-                sendJson(out, 200, res.toString())
+                replyJson(200, res.toString())
             } catch (e: Exception) {
-                sendJson(out, 400, JSONObject().put("error", e.message ?: "Error en consulta SQL").toString())
+                replyJson(400, JSONObject().put("error", e.message ?: "Error en consulta SQL").toString())
             }
         }
 
@@ -3325,9 +3798,9 @@ class EmbeddedControlPlaneServer(
                 ?: EmbeddedDatabaseEngine.DEFAULT_DB_NAME
             return try {
                 val res = dbEngine.exportDatabaseSql(database)
-                sendJson(out, 200, res.toString())
+                replyJson(200, res.toString())
             } catch (e: Exception) {
-                sendJson(out, 400, JSONObject().put("error", e.message ?: "Error exportando base de datos").toString())
+                replyJson(400, JSONObject().put("error", e.message ?: "Error exportando base de datos").toString())
             }
         }
 
@@ -3336,13 +3809,13 @@ class EmbeddedControlPlaneServer(
             val database = json.optString("database", queryParams["database"] ?: EmbeddedDatabaseEngine.DEFAULT_DB_NAME).trim()
             val sql = json.optString("sql", "").trim()
             if (sql.isEmpty()) {
-                return sendJson(out, 400, JSONObject().put("error", "El contenido del archivo .SQL está vacío.").toString())
+                return replyJson(400, JSONObject().put("error", "El contenido del archivo .SQL está vacío.").toString())
             }
             return try {
                 val res = dbEngine.importDatabaseSql(database, sql)
-                sendJson(out, 200, res.toString())
+                replyJson(200, res.toString())
             } catch (e: Exception) {
-                sendJson(out, 400, JSONObject().put("error", e.message ?: "Error importando archivo SQL").toString())
+                replyJson(400, JSONObject().put("error", e.message ?: "Error importando archivo SQL").toString())
             }
         }
 
@@ -3350,7 +3823,7 @@ class EmbeddedControlPlaneServer(
         // SUPERVIVENCIA DE RED WI-FI (FAILOVER / FAILBACK)
         // ====================================================================
         if (path == "/api/v1/network/failover/status" && method == "GET") {
-            return sendJson(out, 200, JSONObject().put("failover", buildFailoverJson()).toString())
+            return replyJson(200, JSONObject().put("failover", buildFailoverJson()).toString())
         }
 
         if (path == "/api/v1/network/failover/toggle" && method == "POST") {
@@ -3367,8 +3840,7 @@ class EmbeddedControlPlaneServer(
                     .apply()
             }
 
-            return sendJson(
-                out,
+            return replyJson(
                 200,
                 JSONObject()
                     .put(
@@ -3381,7 +3853,630 @@ class EmbeddedControlPlaneServer(
             )
         }
 
-        return sendJson(out, 200, JSONObject().put("status", "ok").toString())
+        return replyJson(404, JSONObject().put("error", "Endpoint no encontrado: $path").toString())
+    }
+
+    // ========================================================================
+    // DESPLIEGUE ATÓMICO IN-PLACE, PRESERVACIÓN DE ESTADO Y ROLLBACK AUTOMÁTICO
+    // ========================================================================
+
+    private fun readSimpleEnvMap(envFile: File): LinkedHashMap<String, String> {
+        val map = LinkedHashMap<String, String>()
+        if (!envFile.exists() || !envFile.isFile) return map
+        runCatching {
+            envFile.readLines(Charsets.UTF_8).forEach { rawLine ->
+                val trimmed = rawLine.trim()
+                if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && trimmed.contains("=")) {
+                    val k = trimmed.substringBefore("=").trim()
+                    val v = SecurityUtils.sanitizeEnvValue(trimmed.substringAfter("=")).trim('"', '\'')
+                    if (SecurityUtils.isSafeEnvKey(k)) {
+                        map[k] = v
+                    }
+                }
+            }
+        }
+        return map
+    }
+
+    private fun copyDirOrFilePreserving(src: File, dst: File) {
+        if (!src.exists() || Files.isSymbolicLink(src.toPath())) return
+        if (src.isFile) {
+            dst.parentFile?.mkdirs()
+            src.inputStream().use { input ->
+                FileOutputStream(dst).use { output ->
+                    input.copyTo(output, bufferSize = 32 * 1024)
+                }
+            }
+            return
+        }
+        if (src.isDirectory) {
+            dst.mkdirs()
+            val children = src.listFiles() ?: return
+            for (child in children) {
+                if (Files.isSymbolicLink(child.toPath())) continue
+                if (child.name == "node_modules" || child.name == ".git") continue
+                copyDirOrFilePreserving(child, File(dst, child.name))
+            }
+        }
+    }
+
+    private fun preserveAppStateOnUpdate(
+        oldTargetDir: File,
+        stagingDir: File,
+        appName: String,
+        customPreservePaths: List<String>
+    ) {
+        if (!oldTargetDir.exists()) return
+        val oldRoot = resolveEffectiveAppRoot(oldTargetDir)
+        val newRoot = resolveEffectiveAppRoot(stagingDir)
+
+        // 1. Preservar y hacer merge de archivos .env (los secretos existentes del usuario tienen prioridad)
+        for (envName in listOf(".env", ".env.production", ".env.local")) {
+            val oldEnvInRoot = File(oldRoot, envName)
+            val oldEnvInBase = File(oldTargetDir, envName)
+            val chosenOldEnv = when {
+                oldEnvInRoot.exists() && oldEnvInRoot.isFile -> oldEnvInRoot
+                oldEnvInBase.exists() && oldEnvInBase.isFile -> oldEnvInBase
+                else -> null
+            } ?: continue
+
+            val newEnvFile = File(newRoot, envName)
+            val merged = LinkedHashMap<String, String>()
+            if (newEnvFile.exists() && newEnvFile.isFile) {
+                merged.putAll(readSimpleEnvMap(newEnvFile))
+            }
+            merged.putAll(readSimpleEnvMap(chosenOldEnv))
+            if (merged.isNotEmpty()) {
+                val content = merged.entries.joinToString("\n") { "${it.key}=${it.value}" } + "\n"
+                newEnvFile.parentFile?.mkdirs()
+                newEnvFile.writeText(content, Charsets.UTF_8)
+            } else {
+                copyDirOrFilePreserving(chosenOldEnv, newEnvFile)
+            }
+        }
+
+        // 2. Preservar appsettings.json / appsettings.Production.json (.NET)
+        for (cfgName in listOf("appsettings.json", "appsettings.Production.json")) {
+            val oldCfg = File(oldRoot, cfgName).takeIf { it.exists() && it.isFile }
+                ?: File(oldTargetDir, cfgName).takeIf { it.exists() && it.isFile }
+            if (oldCfg != null) {
+                copyDirOrFilePreserving(oldCfg, File(newRoot, cfgName))
+            }
+        }
+
+        // 3. Preservar carpetas persistentes estándar + personalizadas (data, storage, uploads, public/uploads, etc.)
+        val dirTargets = linkedSetOf("data", "storage", "uploads", "public/uploads", "logs")
+        for (rawCustom in customPreservePaths) {
+            val clean = rawCustom.replace('\\', '/').trim().trimStart('/').trimEnd('/')
+            if (clean.isNotEmpty() && !clean.contains("..") && !clean.contains("*")) {
+                dirTargets.add(clean)
+            }
+        }
+
+        for (rel in dirTargets) {
+            val src = SecurityUtils.safeResolveWithin(oldRoot, rel)
+                ?.takeIf { it.exists() }
+                ?: SecurityUtils.safeResolveWithin(oldTargetDir, rel)?.takeIf { it.exists() }
+            if (src != null) {
+                val dst = SecurityUtils.safeResolveWithin(newRoot, rel) ?: continue
+                copyDirOrFilePreserving(src, dst)
+            }
+        }
+
+        // 4. Preservar bases de datos SQLite (*.db, *.sqlite, *.sqlite3, *.db-wal, *.db-shm)
+        runCatching {
+            oldRoot.walkTopDown()
+                .maxDepth(4)
+                .onEnter { dir ->
+                    !Files.isSymbolicLink(dir.toPath()) &&
+                        dir.name != "node_modules" && dir.name != ".git" && dir.name != "__MACOSX"
+                }
+                .filter { f ->
+                    !Files.isSymbolicLink(f.toPath()) && f.isFile &&
+                        DEFAULT_PERSIST_EXTENSIONS.any { ext -> f.name.lowercase().endsWith(ext) }
+                }
+                .forEach { dbFile ->
+                    val rel = dbFile.relativeTo(oldRoot).path.replace('\\', '/')
+                    val dst = SecurityUtils.safeResolveWithin(newRoot, rel)
+                    if (dst != null) {
+                        copyDirOrFilePreserving(dbFile, dst)
+                    }
+                }
+        }
+
+        appendAppLog(appName, "[CPS-Deploy] 🛡️ Estado persistente (.env, data/, uploads/, SQLite) preservado en staging.")
+    }
+
+    private fun downloadGithubArchiveZip(repoUrl: String, branch: String, destFile: File): Boolean {
+        val m = Regex("^https://github\\.com/([a-zA-Z0-9._-]+)/([a-zA-Z0-9._-]+?)(?:\\.git)?/?$").find(repoUrl)
+            ?: return false
+        val owner = m.groupValues[1]
+        val repo = m.groupValues[2]
+        val archiveUrl = "https://github.com/$owner/$repo/archive/refs/heads/$branch.zip"
+        val conn = (URL(archiveUrl).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 15_000
+            readTimeout = 45_000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", "CajitaPaaS-Deploy/1.0")
+        }
+        return try {
+            if (conn.responseCode !in 200..299) return false
+            BufferedInputStream(conn.inputStream, 32 * 1024).use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        total += r
+                        if (total > 120L * 1024L * 1024L) {
+                            throw SecurityException("Repositorio supera el tamaño máximo permitido (120 MB).")
+                        }
+                        output.write(buf, 0, r)
+                    }
+                    output.flush()
+                }
+            }
+            true
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun moveDirectoryReplacing(src: File, dst: File): Boolean {
+        if (dst.exists()) dst.deleteRecursively()
+        if (src.renameTo(dst)) return true
+        return runCatching {
+            copyDirOrFilePreserving(src, dst)
+            src.deleteRecursively()
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun deployAppAtomically(
+        appName: String,
+        appRole: String,
+        routePath: String,
+        dbName: String,
+        deployMode: String,
+        preservePathsRaw: String,
+        uploadedMultipartFile: File?,
+        isGitDeploy: Boolean,
+        gitRepoUrl: String,
+        gitBranch: String
+    ): Pair<Int, JSONObject> {
+        val projectsObj = loadSavedProjects()
+        val existing = projectsObj.optJSONObject(appName)
+        val previousConfigSnapshot = existing?.let { JSONObject(it.toString()) }
+
+        // Asignar un puerto libre exclusivo para esta app (3001, 3003, 3005...)
+        val usedPorts = mutableSetOf<Int>()
+        val k = projectsObj.keys()
+        while (k.hasNext()) {
+            val key = k.next()
+            if (key != appName) {
+                usedPorts.add(projectsObj.optJSONObject(key)?.optInt("activePort", 0) ?: 0)
+            }
+        }
+        var candidatePort = existing?.optInt("activePort", 3001) ?: 3001
+        while (usedPorts.contains(candidatePort)) {
+            candidatePort += 2
+        }
+
+        val nextColor = if (existing?.optString("activeColor") == "blue") "green" else "blue"
+        val appTargetDir = File(deployedAppsBaseDir, appName)
+        val ts = System.currentTimeMillis()
+        val stagingDir = File(deployedAppsBaseDir, ".staging_${appName}_$ts")
+        val backupDir = File(deployedAppsBaseDir, ".backup_${appName}_$ts")
+
+        var filesExtracted = 0
+        try {
+            if (isGitDeploy) {
+                if (!Regex("^https://[a-zA-Z0-9._/-]+\\.git$").matches(gitRepoUrl)) {
+                    return 400 to JSONObject().put("error", "URL de repositorio Git HTTPS inválida (debe terminar en .git).")
+                }
+                val tempGitZip = File(context.cacheDir, "git_dl_${appName}_$ts.zip")
+                try {
+                    val downloaded = runCatching {
+                        downloadGithubArchiveZip(gitRepoUrl, gitBranch, tempGitZip)
+                    }.getOrElse { err ->
+                        return 422 to JSONObject()
+                            .put("status", "rollback")
+                            .put("rolledBack", existing != null)
+                            .put("error", err.message ?: "Error descargando repositorio Git.")
+                    }
+                    if (downloaded && tempGitZip.exists() && tempGitZip.length() > 4L) {
+                        filesExtracted = extractZipFromMultipartFile(tempGitZip, stagingDir)
+                    } else if (existing != null) {
+                        return 422 to JSONObject()
+                            .put("status", "rollback")
+                            .put("rolledBack", true)
+                            .put("error", "No se pudo descargar la rama '$gitBranch' de $gitRepoUrl. Tu versión anterior sigue online.")
+                    }
+                } finally {
+                    runCatching { tempGitZip.delete() }
+                }
+            } else if (uploadedMultipartFile != null && uploadedMultipartFile.exists()) {
+                filesExtracted = try {
+                    extractZipFromMultipartFile(uploadedMultipartFile, stagingDir)
+                } catch (sec: SecurityException) {
+                    stagingDir.deleteRecursively()
+                    return 400 to JSONObject()
+                        .put("status", "rejected")
+                        .put("rolledBack", existing != null)
+                        .put("error", sec.message ?: "Paquete .ZIP rechazado por validación de seguridad.")
+                } catch (e: Exception) {
+                    stagingDir.deleteRecursively()
+                    return 400 to JSONObject()
+                        .put("status", "error")
+                        .put("rolledBack", existing != null)
+                        .put("error", "Error descomprimiendo paquete .ZIP: ${e.message}")
+                }
+
+                if (filesExtracted == 0) {
+                    stagingDir.deleteRecursively()
+                    return 400 to JSONObject()
+                        .put("status", "error")
+                        .put("rolledBack", existing != null)
+                        .put("error", "El archivo .ZIP no contiene archivos válidos o está dañado. La app actual sigue intacta.")
+                }
+            }
+
+            if (!stagingDir.exists() || (stagingDir.listFiles()?.size ?: 0) == 0) {
+                if (existing != null) {
+                    stagingDir.deleteRecursively()
+                    return 400 to JSONObject()
+                        .put("status", "error")
+                        .put("rolledBack", true)
+                        .put("error", "No se recibió código nuevo para actualizar '$appName'.")
+                }
+                stagingDir.mkdirs()
+                File(stagingDir, "index.html").writeText(
+                    """
+                    <!DOCTYPE html>
+                    <html lang="es">
+                    <head><meta charset="UTF-8"><title>$appName · CajitaPaaS</title></head>
+                    <body style="background:#0d131a;color:#f5f9fc;font-family:sans-serif;text-align:center;padding:3rem;">
+                      <h1 style="color:#00e5a3;">🚀 $appName está Online</h1>
+                      <p>Desplegado con éxito en CajitaPaaS (Puerto :$candidatePort · Ruta: $routePath)</p>
+                    </body>
+                    </html>
+                    """.trimIndent()
+                )
+            }
+
+            val savedPreserveRaw = existing?.optString("preservePaths", "") ?: ""
+            val combinedPreserveRaw = if (preservePathsRaw.isNotEmpty()) preservePathsRaw else savedPreserveRaw
+            val preserveList = combinedPreserveRaw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+
+            // Preservar .env, appsettings y carpetas persistentes antes de hacer el swap atómico
+            if (deployMode == "update" && appTargetDir.exists()) {
+                preserveAppStateOnUpdate(appTargetDir, stagingDir, appName, preserveList)
+            }
+
+            // Validar entrypoint en staging ANTES de detener la app en producción si ya existía una versión previa
+            val stagedEffectiveRoot = resolveEffectiveAppRoot(stagingDir)
+            val stagedIsNode = findNodeEntryScript(stagedEffectiveRoot) != null
+            val stagedIsDotnet = !stagedIsNode && findDotnetEntryAssembly(stagedEffectiveRoot) != null
+            val stagedIsGo = !stagedIsNode && !stagedIsDotnet && findGoBinaryEntry(stagedEffectiveRoot, appName) != null
+            val stagedIsBackendRuntime = stagedIsNode || stagedIsDotnet || stagedIsGo
+
+            if (appRole == "backend" && !stagedIsBackendRuntime && existing != null) {
+                stagingDir.deleteRecursively()
+                val errMsg = "El nuevo paquete para '$appName' no contiene un entrypoint ejecutable válido (Node/Go/.NET). Rollback preventivo: versión anterior intacta."
+                appendAppLog(appName, "[CPS-Rollback] 🛡️ $errMsg")
+                return 422 to JSONObject()
+                    .put("status", "rollback")
+                    .put("rolledBack", true)
+                    .put("error", errMsg)
+            }
+
+            // Detener ordenadamente el servicio anterior sin perder su configuración
+            if (appTargetDir.exists()) {
+                stopDedicatedAppServer(appName)
+                repeat(10) {
+                    if (!isLocalPortOpen(candidatePort + 10000, 60)) return@repeat
+                    Thread.sleep(100)
+                }
+                if (!moveDirectoryReplacing(appTargetDir, backupDir)) {
+                    stagingDir.deleteRecursively()
+                    startDedicatedAppServer(appName, candidatePort)
+                    return 500 to JSONObject().put("error", "No se pudo respaldar la versión anterior en disco.")
+                }
+            }
+
+            if (!moveDirectoryReplacing(stagingDir, appTargetDir)) {
+                if (backupDir.exists()) {
+                    moveDirectoryReplacing(backupDir, appTargetDir)
+                    startDedicatedAppServer(appName, candidatePort)
+                }
+                return 500 to JSONObject().put("error", "Error moviendo staging a producción.")
+            }
+
+            if (dbName.isNotEmpty()) {
+                syncDbNameToAppEnvFile(appName, dbName)
+            }
+            val envVarsFromZip = readEnvMapFromAppName(appName)
+            val envDetectedDb = envVarsFromZip["DB_NAME"]?.takeIf { it.isNotBlank() }
+                ?: envVarsFromZip["DB_DATABASE"]?.takeIf { it.isNotBlank() }
+                ?: envVarsFromZip["DATABASE"]?.takeIf { it.isNotBlank() }
+
+            val lanIp = getDeviceLanIp()
+            val cleanRoute = extractPrimaryRoutePrefix(routePath, "/")
+            val primaryUrl = if (appRole == "frontend" || appRole == "fullstack") {
+                "http://$lanIp:$GATEWAY_PORT$cleanRoute"
+            } else {
+                "http://$lanIp:$candidatePort"
+            }
+
+            val slotInfo = JSONObject()
+                .put("appRole", appRole)
+                .put("routePath", routePath)
+                .put("activeColor", nextColor)
+                .put("activePort", candidatePort)
+                .put("filesExtracted", filesExtracted)
+                .put("appUrl", primaryUrl)
+                .put("directPortUrl", "http://$lanIp:$candidatePort")
+                .put("gatewayUrl", "http://$lanIp:$GATEWAY_PORT$cleanRoute")
+                .put("pid", 4200 + (projectsObj.length() * 17))
+                .put("memoryMb", if (appRole == "frontend") 38 else 54)
+                .put("preservePaths", combinedPreserveRaw)
+
+            for (resKey in listOf("maxRamMb", "cpuCoresLimit", "cpuPriorityNice", "workerThreads", "maxDiskMb")) {
+                if (existing?.has(resKey) == true) {
+                    slotInfo.put(resKey, existing.optInt(resKey))
+                }
+            }
+
+            val effectiveAppDb = when {
+                dbName.isNotEmpty() -> dbName
+                !envDetectedDb.isNullOrBlank() -> envDetectedDb
+                else -> existing?.optString("dbName") ?: ""
+            }
+            if (effectiveAppDb.isNotEmpty()) {
+                slotInfo.put("dbName", effectiveAppDb)
+            }
+
+            projectsObj.put(appName, slotInfo)
+            saveProjects(projectsObj)
+
+            val depReport = inspectAppDependencies(appName)
+            val missingArr = depReport.optJSONArray("missing") ?: JSONArray()
+            if (missingArr.length() > 0) {
+                val missingNames = (0 until missingArr.length()).mapNotNull {
+                    missingArr.optJSONObject(it)?.optString("name")
+                }
+                appendAppLog(
+                    appName,
+                    "[CPS-Dependencies] ⚠️ Se detectaron ${missingNames.size} dependencias pendientes de autorización: ${missingNames.joinToString(", ")}"
+                )
+            }
+
+            startDedicatedAppServer(appName, candidatePort)
+
+            // Healthcheck de arranque y Rollback automático si la nueva versión falla al iniciar
+            if (stagedIsBackendRuntime && missingArr.length() == 0 && backupDir.exists()) {
+                val internalPort = candidatePort + 10000
+                var healthy = false
+                var failedEarly = false
+                repeat(35) {
+                    if (isLocalPortOpen(internalPort, 150)) {
+                        healthy = true
+                        return@repeat
+                    }
+                    val wd = appWatchdogState[appName] ?: ""
+                    if (wd in setOf("error_start", "crash_loop", "incompatible_arch", "missing_publish", "no_runtime")) {
+                        failedEarly = true
+                        return@repeat
+                    }
+                    val proc = appProcesses[appName]
+                    if (it > 8 && proc != null && !proc.isAlive && !isLocalPortOpen(internalPort, 80)) {
+                        failedEarly = true
+                        return@repeat
+                    }
+                    Thread.sleep(200)
+                }
+
+                if (!healthy || failedEarly) {
+                    val failureLog = appNodeLogs[appName] ?: "El proceso no abrió el puerto interno :$internalPort dentro del tiempo límite."
+                    appendAppLog(appName, "[CPS-Rollback] ❌ La nueva versión falló al iniciar. Ejecutando rollback automático...")
+                    stopDedicatedAppServer(appName)
+                    appTargetDir.deleteRecursively()
+                    moveDirectoryReplacing(backupDir, appTargetDir)
+
+                    if (previousConfigSnapshot != null) {
+                        val restoredProjects = loadSavedProjects()
+                        restoredProjects.put(appName, previousConfigSnapshot)
+                        saveProjects(restoredProjects)
+                        startDedicatedAppServer(appName, previousConfigSnapshot.optInt("activePort", candidatePort))
+                    } else {
+                        startDedicatedAppServer(appName, candidatePort)
+                    }
+                    appendAppLog(appName, "[CPS-Rollback] 🛡️ Rollback completado. Versión anterior restaurada y online.")
+                    return 422 to JSONObject()
+                        .put("status", "rollback")
+                        .put("rolledBack", true)
+                        .put("code", "HEALTHCHECK_ROLLBACK")
+                        .put("error", failureLog)
+                        .put("message", "La nueva versión falló al arrancar; se restauró la versión anterior automáticamente.")
+                }
+            }
+
+            runCatching { backupDir.deleteRecursively() }
+
+            val deployPayload = JSONObject(slotInfo.toString())
+                .put("appName", appName)
+                .put("deployMode", deployMode)
+                .put("preservedData", deployMode == "update" && previousConfigSnapshot != null)
+                .put("missingDependencies", missingArr)
+                .put("dependencyReport", depReport)
+
+            return 200 to JSONObject()
+                .put("status", "success")
+                .put(
+                    "message",
+                    if (deployMode == "update" && previousConfigSnapshot != null)
+                        "¡App actualizada in-place conservando datos y .env!"
+                    else "¡Sistema desplegado con éxito!"
+                )
+                .put("deployment", deployPayload)
+        } finally {
+            runCatching { if (stagingDir.exists()) stagingDir.deleteRecursively() }
+        }
+    }
+
+    private fun exportSystemBackupZip(): File {
+        val backupsDir = File(context.cacheDir, "backups").apply { mkdirs() }
+        val backupFile = File(backupsDir, "cajitapaas-backup-${System.currentTimeMillis()}.zip")
+        val projectsObj = loadSavedProjects()
+
+        ZipOutputStream(FileOutputStream(backupFile)).use { zos ->
+            val manifest = JSONObject()
+                .put("format", "cajitapaas-backup-v1")
+                .put("exportedAt", System.currentTimeMillis())
+                .put("versionCode", com.cajitapaas.BuildConfig.VERSION_CODE)
+                .put("versionName", com.cajitapaas.BuildConfig.VERSION_NAME)
+            zos.putNextEntry(ZipEntry("manifest.json"))
+            zos.write(manifest.toString(2).toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+
+            zos.putNextEntry(ZipEntry("projects.json"))
+            zos.write(projectsObj.toString(2).toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+
+            // Exportar código + datos de todas las apps desplegadas (omitiendo symlinks / node_modules / staging)
+            val appDirs = deployedAppsBaseDir.listFiles() ?: emptyArray()
+            for (appDir in appDirs) {
+                if (!appDir.isDirectory || appDir.name.startsWith(".")) continue
+                if (!SecurityUtils.isValidAppName(appDir.name)) continue
+                appDir.walkTopDown()
+                    .onEnter { sub ->
+                        !Files.isSymbolicLink(sub.toPath()) &&
+                            sub.name != "node_modules" && sub.name != ".git"
+                    }
+                    .filter { f -> !Files.isSymbolicLink(f.toPath()) && f.isFile }
+                    .forEach { file ->
+                        val rel = file.relativeTo(deployedAppsBaseDir).path.replace('\\', '/')
+                        zos.putNextEntry(ZipEntry("apps/$rel"))
+                        FileInputStream(file).use { fis -> fis.copyTo(zos, 32 * 1024) }
+                        zos.closeEntry()
+                    }
+            }
+
+            // Exportar dumps SQL de todas las bases de datos de usuario en MariaDB
+            val userDbs = dbEngine.listUserDatabases()
+            for (dbName in userDbs) {
+                runCatching {
+                    val dump = dbEngine.exportDatabaseSql(dbName)
+                    val sqlText = dump.optString("sql", "")
+                    if (sqlText.isNotBlank()) {
+                        zos.putNextEntry(ZipEntry("databases/$dbName.sql"))
+                        zos.write(sqlText.toByteArray(Charsets.UTF_8))
+                        zos.closeEntry()
+                    }
+                }
+            }
+        }
+        return backupFile
+    }
+
+    private fun importSystemBackupZip(multipartFile: File): JSONObject {
+        val tempExtractDir = File(context.cacheDir, "restore_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val count = extractZipFromMultipartFile(multipartFile, tempExtractDir)
+            if (count == 0) {
+                throw IllegalArgumentException("El archivo de backup está vacío o no es un .ZIP válido.")
+            }
+
+            var restoredApps = 0
+            var restoredDbs = 0
+
+            val projectsFile = File(tempExtractDir, "projects.json")
+            if (projectsFile.exists() && projectsFile.isFile) {
+                val restoredProjects = JSONObject(projectsFile.readText(Charsets.UTF_8))
+                val merged = loadSavedProjects()
+                val keys = restoredProjects.keys()
+                while (keys.hasNext()) {
+                    val appName = keys.next()
+                    if (!SecurityUtils.isValidAppName(appName)) continue
+                    val info = restoredProjects.optJSONObject(appName) ?: continue
+                    merged.put(appName, info)
+                }
+                saveProjects(merged)
+            }
+
+            val appsBackupDir = File(tempExtractDir, "apps")
+            if (appsBackupDir.exists() && appsBackupDir.isDirectory) {
+                val appFolders = appsBackupDir.listFiles() ?: emptyArray()
+                for (srcAppDir in appFolders) {
+                    if (!srcAppDir.isDirectory || !SecurityUtils.isValidAppName(srcAppDir.name)) continue
+                    val appName = srcAppDir.name
+                    stopDedicatedAppServer(appName)
+                    val destAppDir = File(deployedAppsBaseDir, appName)
+                    copyDirOrFilePreserving(srcAppDir, destAppDir)
+                    restoredApps++
+                }
+            }
+
+            val dbsBackupDir = File(tempExtractDir, "databases")
+            if (dbsBackupDir.exists() && dbsBackupDir.isDirectory) {
+                val sqlFiles = dbsBackupDir.listFiles() ?: emptyArray()
+                for (sqlFile in sqlFiles) {
+                    if (!sqlFile.isFile || !sqlFile.name.endsWith(".sql", ignoreCase = true)) continue
+                    val dbName = sqlFile.name.removeSuffix(".sql")
+                    if (runCatching { SecurityUtils.requireValidSqlIdentifier(dbName) }.isFailure) continue
+                    val sqlContent = sqlFile.readText(Charsets.UTF_8)
+                    if (sqlContent.isNotBlank()) {
+                        dbEngine.importDatabaseSql(dbName, sqlContent)
+                        restoredDbs++
+                    }
+                }
+            }
+
+            restoreRunningAppServers()
+            return JSONObject()
+                .put("status", "success")
+                .put("restoredApps", restoredApps)
+                .put("restoredDatabases", restoredDbs)
+                .put("message", "Backup restaurado: $restoredApps app(s) y $restoredDbs base(s) de datos.")
+        } finally {
+            runCatching { tempExtractDir.deleteRecursively() }
+        }
+    }
+
+    private fun sendBinaryFileDownload(
+        out: OutputStream,
+        file: File,
+        downloadName: String,
+        mimeType: String,
+        headers: Map<String, String>
+    ) {
+        val safeFilename = downloadName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val header = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Content-Type: $mimeType\r\n")
+            append("Content-Length: ${file.length()}\r\n")
+            append("Content-Disposition: attachment; filename=\"$safeFilename\"\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("X-Frame-Options: DENY\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Vary: Origin\r\n")
+            val allowedOrigin = resolveAllowedControlPlaneOrigin(headers["origin"], headers["host"])
+            if (allowedOrigin != null) {
+                append("Access-Control-Allow-Origin: $allowedOrigin\r\n")
+            }
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(header.toByteArray(Charsets.UTF_8))
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(32 * 1024)
+            while (true) {
+                val r = fis.read(buf)
+                if (r <= 0) break
+                out.write(buf, 0, r)
+            }
+        }
+        out.flush()
     }
 
     private fun buildTunnelStatusJson(): JSONObject {
@@ -3507,32 +4602,87 @@ class EmbeddedControlPlaneServer(
     }
 
     private fun serveStaticAsset(rawPath: String, out: OutputStream) {
-        val cleanPath = if (rawPath == "/" || rawPath.isEmpty()) "public/index.html" else "public/${rawPath.trimStart('/')}"
+        val normalized = rawPath.replace('\\', '/').trimStart('/')
+        if (normalized.contains("..") || normalized.any { it.code < 32 }) {
+            val forbidden = "403 Forbidden".toByteArray()
+            out.write("HTTP/1.1 403 Forbidden\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: ${forbidden.size}\r\nConnection: close\r\n\r\n".toByteArray())
+            out.write(forbidden)
+            out.flush()
+            return
+        }
+        val cleanPath = if (normalized.isEmpty()) "public/index.html" else "public/$normalized"
         try {
             val bytes = context.assets.open(cleanPath).use { it.readBytes() }
             val mime = resolveMimeType(cleanPath)
-            val header = "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            val header = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: $mime\r\n")
+                append("Content-Length: ${bytes.size}\r\n")
+                append("X-Content-Type-Options: nosniff\r\n")
+                append("X-Frame-Options: DENY\r\n")
+                append("Referrer-Policy: no-referrer\r\n")
+                append("Cache-Control: no-store\r\n")
+                append("Connection: close\r\n\r\n")
+            }
             out.write(header.toByteArray(Charsets.UTF_8))
             out.write(bytes)
             out.flush()
         } catch (e: Exception) {
             val notFound = "404 Not Found".toByteArray()
-            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: ${notFound.size}\r\n\r\n".toByteArray())
+            out.write("HTTP/1.1 404 Not Found\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Length: ${notFound.size}\r\nConnection: close\r\n\r\n".toByteArray())
             out.write(notFound)
             out.flush()
         }
     }
 
-    private fun sendJson(out: OutputStream, status: Int, json: String) {
+    private fun sendJson(
+        out: OutputStream,
+        status: Int,
+        json: String,
+        headers: Map<String, String> = emptyMap(),
+        isControlPlane: Boolean = true,
+        extraHeaders: Map<String, String> = emptyMap()
+    ) {
         val bytes = json.toByteArray(Charsets.UTF_8)
         val statusText = when (status) {
             200 -> "OK"
             201 -> "Created"
+            400 -> "Bad Request"
+            401 -> "Unauthorized"
+            403 -> "Forbidden"
             404 -> "Not Found"
+            422 -> "Unprocessable Entity"
+            429 -> "Too Many Requests"
+            500 -> "Internal Server Error"
             503 -> "Service Unavailable"
             else -> "Error"
         }
-        val header = "HTTP/1.1 $status $statusText\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        val header = buildString {
+            append("HTTP/1.1 $status $statusText\r\n")
+            append("Content-Type: application/json; charset=utf-8\r\n")
+            append("Content-Length: ${bytes.size}\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Pragma: no-cache\r\n")
+            if (isControlPlane) {
+                append("X-Frame-Options: DENY\r\n")
+                append("Referrer-Policy: no-referrer\r\n")
+                append("Vary: Origin\r\n")
+                val allowedOrigin = resolveAllowedControlPlaneOrigin(headers["origin"], headers["host"])
+                if (allowedOrigin != null) {
+                    append("Access-Control-Allow-Origin: $allowedOrigin\r\n")
+                }
+                if (status == 401) {
+                    append("WWW-Authenticate: Bearer realm=\"CajitaPaaS\"\r\n")
+                }
+            } else {
+                append("Access-Control-Allow-Origin: *\r\n")
+            }
+            for ((k, v) in extraHeaders) {
+                append("$k: $v\r\n")
+            }
+            append("Connection: close\r\n\r\n")
+        }
         out.write(header.toByteArray(Charsets.UTF_8))
         out.write(bytes)
         out.flush()
@@ -3908,13 +5058,13 @@ class EmbeddedControlPlaneServer(
             if (envInRoot.exists()) runCatching { envInRoot.delete() }
             if (envInEntry.exists()) runCatching { envInEntry.delete() }
         } else {
-            // Caso B: Filas clave = valor o texto .env
+            // Caso B: Filas clave = valor o texto .env (con validación estricta de claves y sanitización)
             if (varsArr != null) {
                 for (i in 0 until varsArr.length()) {
                     val obj = varsArr.optJSONObject(i) ?: continue
-                    val k = obj.optString("key", "").trim().replace(Regex("[^a-zA-Z0-9_.:-]"), "")
-                    val v = obj.optString("value", "").trim()
-                    if (k.isNotEmpty()) {
+                    val k = obj.optString("key", "").trim()
+                    val v = SecurityUtils.sanitizeEnvValue(obj.optString("value", ""))
+                    if (SecurityUtils.isSafeEnvKey(k)) {
                         finalMap[k] = v
                     }
                 }
@@ -3923,8 +5073,8 @@ class EmbeddedControlPlaneServer(
                     val trimmed = line.trim()
                     if (trimmed.isNotEmpty() && !trimmed.startsWith("#") && trimmed.contains("=")) {
                         val k = trimmed.substringBefore("=").trim()
-                        val v = trimmed.substringAfter("=").trim().trim('"', '\'')
-                        if (k.isNotEmpty()) finalMap[k] = v
+                        val v = SecurityUtils.sanitizeEnvValue(trimmed.substringAfter("=")).trim('"', '\'')
+                        if (SecurityUtils.isSafeEnvKey(k)) finalMap[k] = v
                     }
                 }
             }
@@ -4351,16 +5501,14 @@ class EmbeddedControlPlaneServer(
 
                     if (typeFlag == '5' || fullEntryName.endsWith("/")) {
                         if (relPath.isNotEmpty()) {
-                            val dir = File(destPkgDir, relPath)
-                            if (dir.canonicalPath.startsWith(destPkgDir.canonicalPath)) {
-                                dir.mkdirs()
-                            }
+                            val dir = SecurityUtils.safeResolveWithin(destPkgDir, relPath)
+                            dir?.mkdirs()
                         }
                         val pad = ((512L - (fileSize % 512L)) % 512L)
                         skipExactBytes(gis, fileSize + pad)
                     } else if (typeFlag == '0' || typeFlag == '\u0000') {
-                        val outFile = if (relPath.isNotEmpty()) File(destPkgDir, relPath) else null
-                        if (outFile != null && outFile.canonicalPath.startsWith(destPkgDir.canonicalPath)) {
+                        val outFile = if (relPath.isNotEmpty()) SecurityUtils.safeResolveWithin(destPkgDir, relPath) else null
+                        if (outFile != null) {
                             outFile.parentFile?.mkdirs()
                             FileOutputStream(outFile).use { fos ->
                                 var remaining = fileSize

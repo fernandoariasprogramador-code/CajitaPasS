@@ -1,4 +1,4 @@
-name: Build CPS (CajitaPaaS) Android APK
+name: Build CPS (CajitaPaaS) Android Release APK
 
 on:
   push:
@@ -97,14 +97,38 @@ jobs:
               exit 1
             }
 
-      - name: 5. Compilar APK (CajitaPaaS ARM64)
+      - name: 4.5 Decodificar Keystore Release desde GitHub Secrets
+        id: keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error title=Missing Signing Secrets::Configurá ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS y ANDROID_KEY_PASSWORD en GitHub Secrets para firmar Releases OTA persistentes."
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > /tmp/cajitapaas-release.jks
+          chmod 600 /tmp/cajitapaas-release.jks
+          echo "keystore_path=/tmp/cajitapaas-release.jks" >> $GITHUB_OUTPUT
+
+      - name: 5. Compilar APK Release Firmado (CajitaPaaS ARM64)
         working-directory: ./android
+        env:
+          CPS_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          CPS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CPS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CPS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CPS_VERSION_CODE: ${{ github.run_number }}
+          CPS_VERSION_NAME: 1.0.${{ github.run_number }}
         run: |
           set -o pipefail
           GRADLE_BIN="/tmp/gradle-dist/gradle-8.9/bin/gradle"
-          GRADLE_FLAGS="assembleDebug --no-daemon --stacktrace --console=plain"
+          GRADLE_FLAGS="assembleRelease --no-daemon --stacktrace --console=plain"
 
-          echo "Compilando APK de CajitaPaaS con Gradle..."
+          echo "Compilando APK Release firmado de CajitaPaaS (v${CPS_VERSION_NAME}, code=${CPS_VERSION_CODE})..."
           if ! $GRADLE_BIN $GRADLE_FLAGS 2>&1 | tee /tmp/gradle_build.log; then
             echo "::warning title=Gradle Retry::Primer intento finalizó con error (posible rate limit 429 en Maven Central). Reintentando en 10s..."
             sleep 10
@@ -124,38 +148,82 @@ jobs:
             fi
           fi
 
-          echo "## ✅ Compilación en Gradle Exitosa" >> $GITHUB_STEP_SUMMARY
+          APK_OUT=$(find app/build/outputs/apk/release -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_OUT" ] || [ ! -f "$APK_OUT" ]; then
+            echo "::error title=APK Not Found::No se encontró el APK Release firmado en app/build/outputs/apk/release"
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK_OUT"
+          fi
+
+          echo "## ✅ Compilación Release Firmada Exitosa" >> $GITHUB_STEP_SUMMARY
           echo '```text' >> $GITHUB_STEP_SUMMARY
-          find app/build/outputs/apk -type f -name "*.apk" | tee -a $GITHUB_STEP_SUMMARY
+          ls -lh "$APK_OUT" | tee -a $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
-      - name: 6. Publicar APK lista para descargar e instalar en el celular
+      - name: 6. Generar SHA-256 y Manifiesto OTA (version.json)
+        id: manifest
+        run: |
+          set -e
+          APK_PATH=$(find android/app/build/outputs/apk/release -type f -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
+            echo "::error title=APK Not Found::No se encontró el archivo APK Release en android/app/build/outputs/apk/release"
+            exit 1
+          fi
+          cp "$APK_PATH" CajitaPaaS-CPS-ARM64.apk
+          SHA256_VAL=$(sha256sum CajitaPaaS-CPS-ARM64.apk | awk '{print $1}')
+          echo "${SHA256_VAL}  CajitaPaaS-CPS-ARM64.apk" > CajitaPaaS-CPS-ARM64.apk.sha256
+
+          NEW_TAG="v1.0.${{ github.run_number }}"
+          APK_URL="${{ github.server_url }}/${{ github.repository }}/releases/download/${NEW_TAG}/CajitaPaaS-CPS-ARM64.apk"
+          COMMIT_MSG=$(git log -1 --pretty=%s | tr '\n' ' ')
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          OTA_VER_CODE="${{ github.run_number }}" \
+          OTA_VER_NAME="1.0.${{ github.run_number }}" \
+          OTA_TAG="$NEW_TAG" \
+          OTA_APK_URL="$APK_URL" \
+          OTA_SHA256="$SHA256_VAL" \
+          OTA_CHANGELOG="$COMMIT_MSG" \
+          OTA_PUBLISHED_AT="$PUBLISHED_AT" \
+          python3 -c 'import json, os; m={"versionCode":int(os.environ["OTA_VER_CODE"]),"versionName":os.environ["OTA_VER_NAME"],"tag":os.environ["OTA_TAG"],"apkUrl":os.environ["OTA_APK_URL"],"sha256":os.environ["OTA_SHA256"],"changelog":os.environ["OTA_CHANGELOG"],"publishedAt":os.environ["OTA_PUBLISHED_AT"]}; open("version.json","w",encoding="utf-8").write(json.dumps(m,indent=2,ensure_ascii=False)+"\n"); print(json.dumps(m,indent=2))'
+
+          rm -f /tmp/cajitapaas-release.jks
+
+      - name: 7. Subir Artefacto APK Release + Manifiesto OTA
         uses: actions/upload-artifact@v4
         with:
-          name: CajitaPaaS-CPS-ARM64-APK
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: CajitaPaaS-CPS-ARM64-Release-APK
+          path: |
+            CajitaPaaS-CPS-ARM64.apk
+            CajitaPaaS-CPS-ARM64.apk.sha256
+            version.json
           if-no-files-found: error
 
-      - name: 7. Publicar enlace de descarga directa (.apk) en GitHub Releases
+      - name: 8. Publicar Release OTA en GitHub Releases (conservando últimas 5 versiones)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          APK_PATH=$(find android/app/build/outputs/apk/debug -type f -name "*.apk" | head -n 1)
-          if [ -z "$APK_PATH" ] || [ ! -f "$APK_PATH" ]; then
-            echo "::error title=APK Not Found::No se encontró el archivo APK compilado en android/app/build/outputs/apk/debug"
-            exit 1
-          fi
-          echo "Encontrado APK para release: $APK_PATH"
-          cp "$APK_PATH" CajitaPaaS-CPS-ARM64.apk
-
-          # Eliminar releases previos para mantener limpio el repositorio y evitar caché del mismo tag
-          for old_tag in $(gh release list --limit 20 --json tagName -q '.[].tagName'); do
-            gh release delete "$old_tag" --yes --cleanup-tag 2>/dev/null || true
-          done
-
+          set -e
           NEW_TAG="v1.0.${{ github.run_number }}"
-          gh release create "$NEW_TAG" CajitaPaaS-CPS-ARM64.apk \
+          SHA256_VAL=$(awk '{print $1}' CajitaPaaS-CPS-ARM64.apk.sha256)
+
+          gh release create "$NEW_TAG" \
+            CajitaPaaS-CPS-ARM64.apk \
+            CajitaPaaS-CPS-ARM64.apk.sha256 \
+            version.json \
             --target "${{ github.sha }}" \
-            --title "CPS (CajitaPaaS) Android APK — Build #${{ github.run_number }}" \
-            --notes "Instalador oficial APK de CPS (CajitaPaaS) compilado automáticamente desde el commit ${{ github.sha }}." \
+            --title "CPS (CajitaPaaS) Android APK — v1.0.${{ github.run_number }}" \
+            --notes "Release oficial firmado de CPS (CajitaPaaS) · Build #${{ github.run_number }} (${{ github.sha }}). SHA-256: \`${SHA256_VAL}\`. Actualizable vía OTA sin perder datos." \
             --latest
+
+          # Conservar al menos las últimas 5 releases (no romper descargas en curso ni rollback manual)
+          OLD_TAGS=$(gh release list --limit 30 --json tagName -q '.[].tagName' | tail -n +6 || true)
+          for old_tag in $OLD_TAGS; do
+            if [ "$old_tag" != "$NEW_TAG" ]; then
+              gh release delete "$old_tag" --yes --cleanup-tag 2>/dev/null || true
+            fi
+          done

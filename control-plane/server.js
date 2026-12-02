@@ -51,6 +51,8 @@ let adminAuthState = {
   initialized: false,
   salt: null,
   passwordHash: null,
+  tokenVersion: 1,
+  allowRemoteControlPlane: process.env.ALLOW_REMOTE_CONTROL_PLANE === 'true',
   createdAt: null
 };
 
@@ -59,10 +61,21 @@ async function loadAdminAuthState() {
     const raw = await fs.readFile(ADMIN_AUTH_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     if (parsed && parsed.initialized && parsed.salt && parsed.passwordHash) {
-      adminAuthState = parsed;
+      adminAuthState = {
+        tokenVersion: 1,
+        allowRemoteControlPlane: process.env.ALLOW_REMOTE_CONTROL_PLANE === 'true',
+        ...parsed
+      };
     }
   } catch (_e) {
-    adminAuthState = { initialized: false, salt: null, passwordHash: null, createdAt: null };
+    adminAuthState = {
+      initialized: false,
+      salt: null,
+      passwordHash: null,
+      tokenVersion: 1,
+      allowRemoteControlPlane: process.env.ALLOW_REMOTE_CONTROL_PLANE === 'true',
+      createdAt: null
+    };
   }
 }
 
@@ -173,6 +186,102 @@ app.use(
 );
 
 app.use(express.json({ limit: '2mb' }));
+
+function isPrivateOrLanHost(hostRaw) {
+  const host = String(hostRaw || '').replace(/^\[|\]$/g, '').split(':')[0].trim().toLowerCase();
+  if (!host) return false;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+  if (host.startsWith('10.') || host.startsWith('192.168.')) return true;
+  if (host.startsWith('172.')) {
+    const second = Number(host.split('.')[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+function isPublicTunnelRequest(req) {
+  if (
+    req.headers['cf-connecting-ip'] ||
+    req.headers['cf-ray'] ||
+    req.headers['cf-visitor'] ||
+    req.headers['x-forwarded-for'] ||
+    String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https'
+  ) {
+    return true;
+  }
+  const host = req.headers.host;
+  if (host && !isPrivateOrLanHost(host)) return true;
+  return !isPrivateOrLanHost(normalizeIp(req.socket?.remoteAddress || req.ip));
+}
+
+function isAllowedControlPlaneOrigin(originHeader, reqHost) {
+  if (!originHeader) return null;
+  try {
+    const u = new URL(originHeader);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (u.username || u.password) return null;
+    const port = u.port || (u.protocol === 'https:' ? '443' : '80');
+    if (u.protocol === 'http:' && (port === String(PORT) || port === '8080') && isPrivateOrLanHost(u.hostname)) {
+      return u.origin;
+    }
+    if (u.protocol === 'https:' && adminAuthState.allowRemoteControlPlane) {
+      const customDomain = String(tunnelState.customDomain || '').toLowerCase();
+      const pubHost = tunnelState.publicUrl ? new URL(tunnelState.publicUrl).hostname.toLowerCase() : '';
+      const reqHostOnly = String(reqHost || '').split(':')[0].toLowerCase();
+      if (
+        (customDomain && u.hostname.toLowerCase() === customDomain) ||
+        (pubHost && u.hostname.toLowerCase() === pubHost) ||
+        (reqHostOnly && u.hostname.toLowerCase() === reqHostOnly)
+      ) {
+        return u.origin;
+      }
+    }
+    return null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// CORS estricto y cabeceras defensivas en el Control Plane (sin Access-Control-Allow-Origin: *)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Vary', 'Origin');
+
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+  }
+
+  const origin = req.headers.origin;
+  if (origin) {
+    const allowed = isAllowedControlPlaneOrigin(origin, req.headers.host);
+    if (allowed) {
+      res.setHeader('Access-Control-Allow-Origin', allowed);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key');
+    } else if (req.method === 'OPTIONS') {
+      return res.status(403).end();
+    }
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
+  if (
+    (req.path.startsWith('/_control') || req.path.startsWith('/api/')) &&
+    isPublicTunnelRequest(req) &&
+    !adminAuthState.allowRemoteControlPlane
+  ) {
+    return res.status(403).json({
+      error: 'Control Plane aislado: el acceso por túnel público está deshabilitado por defecto.'
+    });
+  }
+
+  next();
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // Limitador global y limitador estricto para despliegues/autenticación
@@ -206,14 +315,12 @@ function safeCompare(a, b) {
 
 /**
  * Middleware de Autenticación Estricta:
- * Soporta Bearer JWT o cabecera X-API-Key con comparación criptográfica en tiempo constante.
+ * Soporta Bearer JWT (verificando versión de token) o cabecera X-API-Key (MASTER_API_KEY) en tiempo constante.
  */
-function requireStrictAuth(req, res, next) {
+async function requireStrictAuth(req, res, next) {
+  await loadAdminAuthState();
   const apiKeyHeader = req.headers['x-api-key'];
-  if (
-    apiKeyHeader &&
-    (verifyAdminPassword(apiKeyHeader) || safeCompare(apiKeyHeader, process.env.MASTER_API_KEY))
-  ) {
+  if (apiKeyHeader && safeCompare(apiKeyHeader, process.env.MASTER_API_KEY)) {
     req.user = { sub: 'paas-admin', role: 'admin' };
     return next();
   }
@@ -223,16 +330,20 @@ function requireStrictAuth(req, res, next) {
     return res.status(401).json({ error: 'No autorizado. Se requiere sesión activa.' });
   }
 
-  const token = authHeader.slice(7);
+  const token = authHeader.slice(7).trim();
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET, {
       algorithms: ['HS256'],
       issuer: 'cajitapaas-control-plane'
     });
+    const currentVer = adminAuthState.tokenVersion || 1;
+    if ((decoded.ver || 1) !== currentVer) {
+      return res.status(401).json({ error: 'Sesión revocada o rotada. Volvé a iniciar sesión.' });
+    }
     req.user = decoded;
     return next();
   } catch (err) {
-    return res.status(403).json({ error: 'Token JWT inválido o expirado.' });
+    return res.status(401).json({ error: 'Token JWT inválido o expirado.' });
   }
 }
 
@@ -411,6 +522,20 @@ async function rebuildCaddyMultiAppConfig() {
     })
     .join('\n\n');
 
+  const controlBlock = adminAuthState.allowRemoteControlPlane
+    ? `    handle_path /_control/* {
+        reverse_proxy 127.0.0.1:${PORT}
+    }`
+    : `    @blocked_control_remote {
+        path /_control /_control/*
+        not remote_ip private_ranges 127.0.0.1 ::1
+    }
+    respond @blocked_control_remote 403
+
+    handle_path /_control/* {
+        reverse_proxy 127.0.0.1:${PORT}
+    }`;
+
   const caddyfileContent = `{
     admin 127.0.0.1:2019
     auto_https disable_redirects
@@ -425,9 +550,7 @@ async function rebuildCaddyMultiAppConfig() {
         -Server
     }
 
-    handle_path /_control/* {
-        reverse_proxy 127.0.0.1:${PORT}
-    }
+${controlBlock}
 
 ${routeBlocks}
 }
@@ -449,15 +572,94 @@ ${routeBlocks}
   }
 }
 
+function parseEnvContent(raw) {
+  const map = new Map();
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || !trimmed.includes('=')) continue;
+    const idx = trimmed.indexOf('=');
+    const key = trimmed.slice(0, idx).trim();
+    const val = trimmed.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '');
+    if (/^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/.test(key)) {
+      map.set(key, val);
+    }
+  }
+  return map;
+}
+
+async function copyPreserving(src, dst) {
+  const st = await fs.lstat(src).catch(() => null);
+  if (!st || st.isSymbolicLink()) return;
+  if (st.isDirectory()) {
+    await fs.mkdir(dst, { recursive: true });
+    const entries = await fs.readdir(src, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.isSymbolicLink() || ent.name === 'node_modules' || ent.name === '.git') continue;
+      await copyPreserving(path.join(src, ent.name), path.join(dst, ent.name));
+    }
+  } else if (st.isFile()) {
+    await fs.mkdir(path.dirname(dst), { recursive: true });
+    await fs.copyFile(src, dst);
+  }
+}
+
+async function preservePersistentAppState(prevDir, nextDir, customPreservePaths = []) {
+  const prevExists = await fs.stat(prevDir).then((s) => s.isDirectory()).catch(() => false);
+  if (!prevExists) return;
+
+  for (const envName of ['.env', '.env.production', '.env.local', 'appsettings.json', 'appsettings.Production.json']) {
+    const oldPath = path.join(prevDir, envName);
+    const newPath = path.join(nextDir, envName);
+    const oldRaw = await fs.readFile(oldPath, 'utf8').catch(() => null);
+    if (oldRaw === null) continue;
+    if (envName.startsWith('.env')) {
+      const newRaw = await fs.readFile(newPath, 'utf8').catch(() => '');
+      const merged = new Map([...parseEnvContent(newRaw), ...parseEnvContent(oldRaw)]);
+      const outText = Array.from(merged.entries()).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+      await fs.writeFile(newPath, outText, 'utf8');
+    } else {
+      await fs.copyFile(oldPath, newPath);
+    }
+  }
+
+  const dirsToPreserve = new Set(['data', 'storage', 'uploads', 'public/uploads', 'logs', ...customPreservePaths]);
+  for (const rel of dirsToPreserve) {
+    const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!clean || clean.includes('..') || clean.includes('*')) continue;
+    const src = path.resolve(prevDir, clean);
+    const dst = path.resolve(nextDir, clean);
+    if (!src.startsWith(path.resolve(prevDir) + path.sep) || !dst.startsWith(path.resolve(nextDir) + path.sep)) continue;
+    await copyPreserving(src, dst);
+  }
+
+  const scanSqlite = async (dir, depth = 0) => {
+    if (depth > 4) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries) {
+      if (ent.isSymbolicLink() || ent.name === 'node_modules' || ent.name === '.git') continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        await scanSqlite(full, depth + 1);
+      } else if (ent.isFile() && /\.(db|sqlite|sqlite3|db-wal|db-shm)$/i.test(ent.name)) {
+        const rel = path.relative(prevDir, full);
+        await copyPreserving(full, path.join(nextDir, rel));
+      }
+    }
+  };
+  await scanSqlite(prevDir);
+}
+
 /**
- * Orquestador central de despliegue Blue/Green Multi-App (Zero-Downtime)
+ * Orquestador central de despliegue Blue/Green Multi-App (Zero-Downtime + Preservación de Estado)
  */
 async function executeBlueGreenDeployment({
   appName,
   appRole = 'backend',
   routePath = '/',
   sourceSetupFn,
-  healthPath = '/health'
+  healthPath = '/health',
+  deployMode = 'update',
+  preservePaths = []
 }) {
   const cleanRoute = sanitizeRoutePath(routePath);
   const { bluePort, greenPort } = allocatePortPairForApp(appName);
@@ -476,6 +678,7 @@ async function executeBlueGreenDeployment({
   const nextProcessName = `${appName}-${nextColor}`;
 
   const nextReleaseDir = path.join(APPS_BASE_DIR, appName, nextColor);
+  const prevReleaseDir = path.join(APPS_BASE_DIR, appName, prevColor);
 
   // Limpiar y preparar directorio del slot candidato
   await fs.rm(nextReleaseDir, { recursive: true, force: true });
@@ -483,6 +686,11 @@ async function executeBlueGreenDeployment({
 
   // Poblar el código fuente (vía ZIP o Git Pull/Clone)
   await sourceSetupFn(nextReleaseDir);
+
+  if (deployMode !== 'clean') {
+    const combinedPreserve = preservePaths.length > 0 ? preservePaths : currentState.preservePaths || [];
+    await preservePersistentAppState(prevReleaseDir, nextReleaseDir, combinedPreserve);
+  }
 
   // Detectar runtime e instalar dependencias
   const runtimeSpec = await resolveRuntimeCommand(nextReleaseDir, nextPort);
@@ -513,6 +721,7 @@ async function executeBlueGreenDeployment({
   if (!isHealthy) {
     // Rollback automático inmediato: destruir v2 fallida y mantener v1 intacta
     await pm2DeleteAsync(nextProcessName);
+    await fs.rm(nextReleaseDir, { recursive: true, force: true }).catch(() => {});
     const rollbackError = new Error(
       `Health Check falló en ${nextProcessName} (127.0.0.1:${nextPort}${healthPath}). Rollback ejecutado; versión anterior sigue activa.`
     );
@@ -530,6 +739,7 @@ async function executeBlueGreenDeployment({
     greenPort,
     activeColor: nextColor,
     activePort: nextPort,
+    preservePaths: preservePaths.length > 0 ? preservePaths : currentState.preservePaths || [],
     updatedAt: new Date().toISOString()
   };
   deploymentRegistry.set(appName, newState);
@@ -539,7 +749,6 @@ async function executeBlueGreenDeployment({
   // 5. Apagar y limpiar la versión antigua (v1)
   if (currentState.activeColor) {
     await pm2DeleteAsync(prevProcessName);
-    const prevReleaseDir = path.join(APPS_BASE_DIR, appName, prevColor);
     await fs.rm(prevReleaseDir, { recursive: true, force: true }).catch(() => {});
   }
 
@@ -566,6 +775,10 @@ async function executeBlueGreenDeployment({
 // 4. ENDPOINTS DEL CONTROL PLANE
 // ============================================================================
 
+app.get('/health', (_req, res) => {
+  return res.json({ status: 'ok' });
+});
+
 /**
  * Verificar si es la primera vez que se abre la app (Onboarding de contraseña Admin)
  */
@@ -578,6 +791,9 @@ app.get('/api/auth/setup-status', async (_req, res) => {
  * Configurar la contraseña de administrador por primera vez
  */
 app.post('/api/auth/setup', strictDeployLimiter, async (req, res) => {
+  if (isPublicTunnelRequest(req)) {
+    return res.status(403).json({ error: 'El onboarding inicial solo está permitido desde la red local.' });
+  }
   await loadAdminAuthState();
   if (adminAuthState.initialized) {
     return res.status(400).json({ error: 'La contraseña de administrador ya fue configurada anteriormente.' });
@@ -595,13 +811,15 @@ app.post('/api/auth/setup', strictDeployLimiter, async (req, res) => {
     initialized: true,
     salt,
     passwordHash,
+    tokenVersion: 1,
+    allowRemoteControlPlane: Boolean(adminAuthState.allowRemoteControlPlane),
     createdAt: new Date().toISOString()
   };
 
   await fs.writeFile(ADMIN_AUTH_FILE, JSON.stringify(adminAuthState, null, 2), { mode: 0o600 });
 
   const token = jwt.sign(
-    { sub: 'paas-admin', role: 'cluster-admin' },
+    { sub: 'paas-admin', role: 'cluster-admin', ver: adminAuthState.tokenVersion },
     process.env.JWT_SECRET,
     { algorithm: 'HS256', expiresIn: '12h', issuer: 'cajitapaas-control-plane' }
   );
@@ -628,12 +846,90 @@ app.post(['/api/v1/auth/token', '/api/auth/login', '/api/login'], strictDeployLi
   }
 
   const token = jwt.sign(
-    { sub: 'paas-admin', role: 'cluster-admin' },
+    { sub: 'paas-admin', role: 'cluster-admin', ver: adminAuthState.tokenVersion || 1 },
     process.env.JWT_SECRET,
     { algorithm: 'HS256', expiresIn: '12h', issuer: 'cajitapaas-control-plane' }
   );
 
   return res.json({ token, expiresIn: 43200 });
+});
+
+app.post('/api/auth/change-password', strictDeployLimiter, requireStrictAuth, async (req, res) => {
+  await loadAdminAuthState();
+  const currentPassword = String(req.body?.currentPassword || '').trim();
+  const newPassword = String(req.body?.newPassword || '').trim();
+  if (newPassword.length < 6) {
+    return res.status(400).json({ error: 'La nueva contraseña debe tener al menos 6 caracteres.' });
+  }
+  if (!verifyAdminPassword(currentPassword)) {
+    return res.status(401).json({ error: 'La contraseña actual es incorrecta.' });
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  adminAuthState.salt = salt;
+  adminAuthState.passwordHash = hashAdminPassword(newPassword, salt);
+  adminAuthState.tokenVersion = (adminAuthState.tokenVersion || 1) + 1;
+  await fs.writeFile(ADMIN_AUTH_FILE, JSON.stringify(adminAuthState, null, 2), { mode: 0o600 });
+
+  const token = jwt.sign(
+    { sub: 'paas-admin', role: 'cluster-admin', ver: adminAuthState.tokenVersion },
+    process.env.JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '12h', issuer: 'cajitapaas-control-plane' }
+  );
+  return res.json({ message: 'Contraseña actualizada y sesiones anteriores invalidadas.', token, expiresIn: 43200 });
+});
+
+app.post('/api/auth/rotate-token', strictDeployLimiter, requireStrictAuth, async (_req, res) => {
+  await loadAdminAuthState();
+  adminAuthState.tokenVersion = (adminAuthState.tokenVersion || 1) + 1;
+  await fs.writeFile(ADMIN_AUTH_FILE, JSON.stringify(adminAuthState, null, 2), { mode: 0o600 });
+  const token = jwt.sign(
+    { sub: 'paas-admin', role: 'cluster-admin', ver: adminAuthState.tokenVersion },
+    process.env.JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: '12h', issuer: 'cajitapaas-control-plane' }
+  );
+  return res.json({ message: 'Sesiones anteriores revocadas. Nuevo token emitido.', token, expiresIn: 43200 });
+});
+
+app.get('/api/v1/security/remote-access', requireStrictAuth, async (_req, res) => {
+  await loadAdminAuthState();
+  return res.json({ allowRemoteControlPlane: Boolean(adminAuthState.allowRemoteControlPlane) });
+});
+
+app.post('/api/v1/security/remote-access', strictDeployLimiter, requireStrictAuth, async (req, res) => {
+  if (isPublicTunnelRequest(req)) {
+    return res.status(403).json({ error: 'Solo podés cambiar el acceso remoto desde la red local.' });
+  }
+  await loadAdminAuthState();
+  adminAuthState.allowRemoteControlPlane = Boolean(req.body?.allowRemoteControlPlane);
+  await fs.writeFile(ADMIN_AUTH_FILE, JSON.stringify(adminAuthState, null, 2), { mode: 0o600 });
+  await rebuildCaddyMultiAppConfig().catch(() => {});
+  return res.json({
+    allowRemoteControlPlane: adminAuthState.allowRemoteControlPlane,
+    message: adminAuthState.allowRemoteControlPlane
+      ? 'Acceso remoto a /_control/ habilitado.'
+      : 'Control Plane aislado únicamente en LAN.'
+  });
+});
+
+app.get('/api/v1/system/info', requireStrictAuth, (_req, res) => {
+  return res.json({
+    packageName: 'cajitapaas-control-plane',
+    versionCode: 1,
+    versionName: '1.0.0-node',
+    canInstallPackages: false,
+    platform: 'nodejs'
+  });
+});
+
+app.get('/api/v1/system/update/check', requireStrictAuth, (_req, res) => {
+  return res.json({
+    updateAvailable: false,
+    currentVersionCode: 1,
+    currentVersionName: '1.0.0-node',
+    remoteVersionCode: 1,
+    remoteVersionName: '1.0.0-node',
+    changelog: 'Actualizaciones OTA de APK disponibles únicamente en la app Android.'
+  });
 });
 
 /**
@@ -1224,6 +1520,9 @@ app.post(
         req.body?.routePath || req.query?.routePath || (appRole === 'backend' ? '/api/*' : '/')
       );
       const healthPath = req.body?.healthPath || '/health';
+      const deployMode = String(req.body?.deployMode || req.query?.deployMode || 'update').toLowerCase() === 'clean' ? 'clean' : 'update';
+      const preserveRaw = String(req.body?.preservePaths || req.query?.preservePaths || '');
+      const preservePaths = preserveRaw.split(',').map((s) => s.trim()).filter(Boolean);
 
       if (!zipPath) {
         return res.status(400).json({ error: 'Archivo .zip (artifact) requerido.' });
@@ -1234,13 +1533,32 @@ app.post(
         appRole,
         routePath,
         healthPath,
+        deployMode,
+        preservePaths,
         sourceSetupFn: async (targetDir) => {
           const zip = new AdmZip(zipPath);
-          // Prevención de Zip-Slip (Path Traversal)
-          for (const entry of zip.getEntries()) {
+          const entries = zip.getEntries();
+          if (entries.length > 5000) {
+            throw new Error('ZIP rechazado: supera el máximo de 5000 entradas.');
+          }
+          let totalSize = 0;
+          const baseResolved = path.resolve(targetDir);
+          for (const entry of entries) {
+            if (/[\x00-\x1f\x7f]/.test(entry.entryName)) {
+              throw new Error(`Entrada con caracteres de control rechazada: ${entry.entryName}`);
+            }
             const resolvedPath = path.resolve(targetDir, entry.entryName);
-            if (!resolvedPath.startsWith(path.resolve(targetDir) + path.sep)) {
+            if (!resolvedPath.startsWith(baseResolved + path.sep) && resolvedPath !== baseResolved) {
               throw new Error(`Entrada maliciosa detectada en ZIP (Zip-Slip): ${entry.entryName}`);
+            }
+            const uncomp = Number(entry.header?.size || 0);
+            const comp = Number(entry.header?.compressedSize || 0);
+            totalSize += uncomp;
+            if (totalSize > 250 * 1024 * 1024) {
+              throw new Error('ZIP rechazado: tamaño total descomprimido excede 250 MB.');
+            }
+            if (comp > 0 && uncomp > 1024 * 1024 && uncomp / comp > 100) {
+              throw new Error(`ZIP rechazado (posible Zip Bomb): ${entry.entryName}`);
             }
           }
           zip.extractAllTo(targetDir, true);
@@ -1279,6 +1597,8 @@ app.post('/api/v1/deploy/git', strictDeployLimiter, requireStrictAuth, async (re
     const repoUrl = String(req.body.repoUrl || '');
     const branch = String(req.body.branch || 'main');
     const healthPath = req.body.healthPath || '/health';
+    const deployMode = String(req.body.deployMode || 'update').toLowerCase() === 'clean' ? 'clean' : 'update';
+    const preservePaths = String(req.body.preservePaths || '').split(',').map((s) => s.trim()).filter(Boolean);
 
     if (!/^https:\/\/[a-zA-Z0-9._/-]+\.git$/.test(repoUrl)) {
       return res.status(400).json({ error: 'URL de repositorio Git HTTPS inválida.' });
@@ -1289,6 +1609,8 @@ app.post('/api/v1/deploy/git', strictDeployLimiter, requireStrictAuth, async (re
       appRole,
       routePath,
       healthPath,
+      deployMode,
+      preservePaths,
       sourceSetupFn: async (targetDir) => {
         const git = simpleGit();
         await git.clone(repoUrl, targetDir, ['--depth', '1', '--branch', branch]);

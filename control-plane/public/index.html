@@ -667,7 +667,7 @@
         <div class="brand-title">
           <h1>
             Cajita<span class="paas">PaaS</span>
-            <span class="cps-badge">CPS v1.0</span>
+            <span id="cpsVersionBadge" class="cps-badge">CPS v1.0</span>
           </h1>
           <p class="brand-subtitle">Tu propio servidor de apps y bases de datos corriendo en Android</p>
         </div>
@@ -886,6 +886,20 @@
               </small>
             </div>
 
+            <div class="grid" style="margin-top: 0.75rem; margin-bottom: 0; gap: 0.75rem;">
+              <div>
+                <label for="zipDeployMode" style="margin-top: 0;">5. Modo de Despliegue</label>
+                <select id="zipDeployMode">
+                  <option value="update" selected>🔄 Actualizar código (mantener datos y .env)</option>
+                  <option value="clean">🧹 Reinstalación limpia (borrar archivos anteriores)</option>
+                </select>
+              </div>
+              <div>
+                <label for="zipPreservePaths" style="margin-top: 0;">Rutas extra a conservar (Opcional)</label>
+                <input type="text" id="zipPreservePaths" placeholder="ej: data, storage, uploads, public/uploads" />
+              </div>
+            </div>
+
             <input type="file" id="zipFileInput" accept=".zip,application/zip" class="hidden" />
 
             <div id="zipDropzone" class="zip-dropzone" role="button" tabindex="0">
@@ -941,6 +955,20 @@
 
             <label for="gitDbName" style="margin-top: 0.75rem;">Base de Datos asociada (Opcional)</label>
             <input type="text" id="gitDbName" placeholder="ej: app_pruebas, cajitapaas" />
+
+            <div class="grid" style="margin-top: 0.75rem; margin-bottom: 0; gap: 0.75rem;">
+              <div>
+                <label for="gitDeployMode" style="margin-top: 0;">Modo de Despliegue</label>
+                <select id="gitDeployMode">
+                  <option value="update" selected>🔄 Actualizar código (mantener datos y .env)</option>
+                  <option value="clean">🧹 Reinstalación limpia</option>
+                </select>
+              </div>
+              <div>
+                <label for="gitPreservePaths" style="margin-top: 0;">Rutas extra a conservar</label>
+                <input type="text" id="gitPreservePaths" placeholder="ej: data, storage, uploads" />
+              </div>
+            </div>
 
             <button id="btnDeployGit" type="button" class="btn" style="margin-top: 1.25rem;">
               🚀 Descargar y Publicar Servicio
@@ -1352,6 +1380,42 @@
             style="background: #05080c; color: #b7d7eb; border: 1px solid var(--border); border-radius: 12px; padding: 0.85rem; font-family: 'Consolas', monospace; font-size: 0.8rem; line-height: 1.45; max-height: 220px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;"
           >Esperando logs de cloudflared...</pre>
         </div>
+
+        <!-- Seguridad del Control Plane y Aislamiento de Túnel -->
+        <div class="card" style="margin-top: 1.25rem; border-color: rgba(255, 179, 0, 0.45);">
+          <h3 class="card-title">🛡️ Seguridad del Panel de Control y Sesiones</h3>
+          <p class="card-desc">
+            Por seguridad, el panel administrativo (<code>/_control/</code> y <code>/api/v1/*</code>) está <strong>aislado en la red LAN (:4000)</strong> y bloqueado desde el túnel público de Cloudflare por defecto.
+          </p>
+
+          <div class="switch-row">
+            <div>
+              <strong id="remoteControlStateTitle" style="font-size: 1rem;">Acceso remoto a /_control por Túnel: BLOQUEADO (Recomendado)</strong>
+              <div style="font-size: 0.83rem; color: var(--text-muted);">
+                Activalo solo si necesitás administrar el servidor desde fuera de tu red Wi-Fi (siempre exige token Bearer + rate-limit).
+              </div>
+            </div>
+            <label class="toggle-switch" title="Permitir o aislar acceso remoto al Control Plane">
+              <input type="checkbox" id="remoteControlOptInSwitch" />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="grid" style="margin-bottom: 0; gap: 0.75rem;">
+            <div>
+              <label for="inputCurrentAdminPass">Contraseña actual</label>
+              <input type="password" id="inputCurrentAdminPass" placeholder="Contraseña actual..." autocomplete="current-password" />
+            </div>
+            <div>
+              <label for="inputNewAdminPass">Nueva contraseña (mín. 6 caracteres)</label>
+              <input type="password" id="inputNewAdminPass" placeholder="Nueva contraseña..." autocomplete="new-password" />
+            </div>
+          </div>
+          <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.9rem;">
+            <button id="btnChangeAdminPass" type="button" class="btn btn-small">🔑 Cambiar Contraseña e Invalidar Sesiones</button>
+            <button id="btnRotateSessions" type="button" class="btn btn-secondary btn-small">🔄 Rotar Token / Cerrar Otras Sesiones</button>
+          </div>
+        </div>
       </section>
 
       <!-- PESTAÑA 4: MONITOR Y GESTOR DE RECURSOS (CPU / RAM / DISCO EN VIVO) -->
@@ -1420,6 +1484,36 @@
             <div class="app-item">
               <span style="color: var(--text-muted);">Cargando telemetría de aplicaciones...</span>
             </div>
+          </div>
+        </div>
+
+        <!-- Actualización OTA de CajitaPaaS (APK) y Backup Completo (.ZIP) -->
+        <div class="grid" style="margin-top: 1.25rem;">
+          <div class="card" style="border-color: rgba(0, 229, 163, 0.45);">
+            <h3 class="card-title">📲 Actualización OTA de CajitaPaaS (APK)</h3>
+            <p class="card-desc">
+              Actualizá la app Android sin desinstalar y conservando todas tus apps, MariaDB y credenciales cifradas. Cada APK se verifica por <strong>SHA-256</strong> antes de instalar.
+            </p>
+            <div id="otaStatusBox" class="dbeaver-info" style="margin-top: 0.5rem; margin-bottom: 0.9rem;">
+              Versión instalada: <strong id="otaCurrentVerVal">-</strong> · Estado: <span id="otaStatusText">Listo para comprobar</span>
+            </div>
+            <div style="display: flex; gap: 0.6rem; flex-wrap: wrap;">
+              <button id="btnCheckOtaUpdate" type="button" class="btn btn-secondary btn-small">🔍 Buscar Actualización</button>
+              <button id="btnInstallOtaUpdate" type="button" class="btn btn-small hidden">⬇️ Descargar e Instalar (SHA-256)</button>
+            </div>
+          </div>
+
+          <div class="card" style="border-color: rgba(24, 144, 255, 0.45);">
+            <h3 class="card-title">🧳 Backup y Migración Completa (.ZIP)</h3>
+            <p class="card-desc">
+              Exportá o restaurá en 1 clic todas tus apps, archivos <code>.env</code>, carpetas de datos y bases de datos MariaDB (ideal para cambiar de teléfono o migrar desde Debug a Release).
+            </p>
+            <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center;">
+              <button id="btnExportSystemBackup" type="button" class="btn btn-small">📥 Exportar Backup Completo (.ZIP)</button>
+              <input type="file" id="systemBackupFileInput" accept=".zip,application/zip" class="hidden" />
+              <button id="btnImportSystemBackup" type="button" class="btn btn-secondary btn-small">📤 Restaurar Backup (.ZIP)</button>
+            </div>
+            <div id="systemBackupStatusText" style="font-size: 0.82rem; color: var(--text-muted); margin-top: 0.65rem;"></div>
           </div>
         </div>
       </section>

@@ -182,7 +182,7 @@ class PaaSRuntimeService : Service() {
     }
 
     private fun restartTunnelBlocking(mode: String, token: String, customDomain: String): String? {
-        val prefs = getSharedPreferences("cps_admin_prefs", Context.MODE_PRIVATE)
+        val prefs = SecurePrefsManager.getPrefs(applicationContext)
         val enabled = prefs.getBoolean("tunnel_enabled", true)
 
         embeddedServer?.publicTunnelUrl = null
@@ -234,7 +234,7 @@ class PaaSRuntimeService : Service() {
             val caBundle = prepareAndroidCaBundle()
 
             while (serviceScope.isActive) {
-                val prefs = getSharedPreferences("cps_admin_prefs", Context.MODE_PRIVATE)
+                val prefs = SecurePrefsManager.getPrefs(applicationContext)
                 val enabled = prefs.getBoolean("tunnel_enabled", true)
                 if (!enabled) {
                     embeddedServer?.tunnelStatus = "disabled"
@@ -337,7 +337,7 @@ class PaaSRuntimeService : Service() {
 
                     val exitCode = proc.waitFor()
                     Log.w(TAG, "Proceso Cloudflared terminó con código $exitCode. Reiniciando túnel en 3s...")
-                    val stillEnabled = getSharedPreferences("cps_admin_prefs", Context.MODE_PRIVATE).getBoolean("tunnel_enabled", true)
+                    val stillEnabled = SecurePrefsManager.getPrefs(applicationContext).getBoolean("tunnel_enabled", true)
                     if (!stillEnabled) {
                         embeddedServer?.tunnelStatus = "disabled"
                         embeddedServer?.publicTunnelUrl = null
