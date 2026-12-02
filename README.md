@@ -69,7 +69,14 @@ Tienes **dos opciones** para descargar el instalador en tu teléfono Android ARM
 
 1. Entra a **[GitHub Actions — Build CPS Android APK](https://github.com/fernandoariasprogramador-code/CajitaPasS/actions/workflows/build-apk.yml)**.
 2. Toca la compilación más reciente con check verde ✅.
-3. Baja hasta la sección **Artifacts** y descarga **`CajitaPaaS-CPS-ARM64-APK`**.
+4. Baja hasta la sección **Artifacts** y descarga **`CajitaPaaS-CPS-ARM64-Release-APK`** (incluye el `.apk` Release firmado, su `.sha256` y `version.json`).
+
+### 🔄 Actualizaciones OTA In-App (Sin desinstalar ni perder datos)
+
+Una vez instalada una versión **Release oficial**, las futuras actualizaciones de CajitaPaaS se descargan e instalan **directamente desde la propia app o desde el Panel Web** (pestaña **4. Recursos** → **📲 Actualización OTA**), verificando obligatoriamente el hash **SHA-256** antes de invocar el instalador de Android y conservando intactos tus proyectos, `.env`, bases de datos MariaDB y credenciales cifradas.
+
+> [!NOTE]
+> Si venías usando una APK antigua compilada en modo `Debug`, revisá la guía de migración única en [`docs/actualizaciones-ota-y-seguridad.md`](docs/actualizaciones-ota-y-seguridad.md) (exportar **Backup Completo `.ZIP`** → instalar la primera Release → importar backup). A partir de ahí, todas las actualizaciones futuras son 100 % automáticas sin desinstalar.
 
 ---
 
@@ -77,9 +84,9 @@ Tienes **dos opciones** para descargar el instalador en tu teléfono Android ARM
 
 1. **Instala la APK** en tu teléfono Android (permite la instalación desde fuentes desconocidas si el sistema lo solicita).
 2. **Abre la app `CPS`**: acepta la exención de optimización de batería y el permiso de notificaciones para que el servidor corra estable en segundo plano; dentro de la app se abrirá el Panel Web integrado (`127.0.0.1:4000`).
-3. **Crea tu contraseña maestra de administrador**: en el primer ingreso, define la contraseña que protegerá el Panel de Control (incluye selector visual para mostrar/ocultar contraseña).
-4. **Accede desde tu PC o navegador externo**: entra a `http://<IP_DE_TU_CELULAR>:4000` (el panel te muestra tu IP local y también expone la URL remota bajo `/_control/` si activas el túnel público).
-5. **Despliega y administra**: sube tus proyectos `.zip` y gestiona apps, variables de entorno, dependencias, bases de datos, túnel y recursos desde las 4 pestañas del panel.
+6. **Crea tu contraseña maestra de administrador**: en el primer ingreso (solo desde red local LAN), define la contraseña que protegerá el Panel de Control (almacenada con **PBKDF2WithHmacSHA256** y cifrada con **Android Keystore / EncryptedSharedPreferences**).
+7. **Accede desde tu PC o navegador externo**: entra a `http://<IP_DE_TU_CELULAR>:4000` (el panel te muestra tu IP local; por seguridad el acceso remoto al panel `/_control/` desde el túnel Cloudflare viene **bloqueado por defecto** y requiere opt-in explícito desde la red LAN).
+8. **Despliega y administra**: sube tus proyectos `.zip` eligiendo **Actualizar código (mantener datos y `.env`)** o **Reinstalación limpia**, y gestiona variables de entorno, dependencias, bases de datos, túnel, backups `.ZIP`, OTA y recursos desde las 4 pestañas del panel.
 
 ---
 
@@ -95,14 +102,14 @@ En la pestaña **🚀 1. Subir o Actualizar mis Apps** puedes desplegar tantos s
 
 Cada rol tiene particularidades distintas al compilar, comprimir el `.ZIP`, definir la **Ruta Web Pública** del Gateway y configurar variables de entorno. Consulta la hoja específica según lo que quieras subir:
 
-| Rol en CajitaPaaS | Guía Paso a Paso | Qué cubre en detalle |
-| :--- | :--- | :--- |
-| 🖥️ **Frontend** | [`docs/guia-frontend.md`](docs/guia-frontend.md) | `dist/` / `build/`, exclusión de `node_modules/`, fallback SPA, proxy `/api/...`, puente automático contra `localhost` (CORS) y despliegue Blue/Green. |
-| ⚙️ **Backend / API** | [`docs/guia-backend-api.md`](docs/guia-backend-api.md) | Empaquetado para **Node.js**, **.NET** (`appsettings.json` / roll-forward) y **Go `linux/arm64`**, puerto directo vs Gateway `:8080` / Cloudflare (múltiples rutas como `/media/*` o `/docs/*`), `PUBLIC_BASE_URL` / `MEDIA_PUBLIC_BASE_URL` y Watchdog. |
-| 🚀 **Sistema Completo** | [`docs/guia-sistema-completo.md`](docs/guia-sistema-completo.md) | Proyectos fullstack en `.NET MVC/Razor/Blazor`, `Node.js + public/` y Go; convivencia de `/` con APIs auxiliares, `ForwardedHeaders` / Antiforgery tras Cloudflare HTTPS, MariaDB y límites de recursos. |
+| Rol en CajitaPaaS       | Guía Paso a Paso                                                 | Qué cubre en detalle                                                                                                                                                                                                                                     |
+| :---------------------- | :--------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 🖥️ **Frontend**         | [`docs/guia-frontend.md`](docs/guia-frontend.md)                 | `dist/` / `build/`, exclusión de `node_modules/`, fallback SPA, proxy `/api/...`, puente automático contra `localhost` (CORS) y despliegue Blue/Green.                                                                                                   |
+| ⚙️ **Backend / API**    | [`docs/guia-backend-api.md`](docs/guia-backend-api.md)           | Empaquetado para **Node.js**, **.NET** (`appsettings.json` / roll-forward) y **Go `linux/arm64`**, puerto directo vs Gateway `:8080` / Cloudflare (múltiples rutas como `/media/*` o `/docs/*`), `PUBLIC_BASE_URL` / `MEDIA_PUBLIC_BASE_URL` y Watchdog. |
+| 🚀 **Sistema Completo** | [`docs/guia-sistema-completo.md`](docs/guia-sistema-completo.md) | Proyectos fullstack en `.NET MVC/Razor/Blazor`, `Node.js + public/` y Go; convivencia de `/` con APIs auxiliares, `ForwardedHeaders` / Antiforgery tras Cloudflare HTTPS, MariaDB y límites de recursos.                                                 |
 
 > [!NOTE]
-> El formulario **Subir App o Sistema en `.ZIP`** acepta paquetes de hasta **100 MB** y detecta automáticamente subcarpetas raíz únicas (por ejemplo si comprimiste la carpeta en lugar de solo su contenido). En la **APK Android embebida**, el código real de producción se sube mediante **`.ZIP`** (la tarjeta de GitHub está orientada al Control Plane Node.js PC/Termux con `simple-git`; en Android actúa solo como registro base si no hay archivos cargados).
+> El formulario **Subir App o Sistema en `.ZIP`** acepta paquetes de hasta **100 MB** y detecta automáticamente subcarpetas raíz únicas (por ejemplo si comprimiste la carpeta en lugar de solo su contenido). Al actualizar una app existente, el modo **🔄 Actualizar código (mantener datos y `.env`)** despliega en un directorio temporal de _staging_, hace _merge_ de tu `.env` sin pisar secretos del usuario, conserva `data/`, `storage/`, `uploads/`, `public/uploads/`, bases SQLite (`*.db`, `*.sqlite*`) y rutas personalizadas (`preservePaths`), y ejecuta **rollback automático** si la nueva versión falla al arrancar. En la **APK Android embebida**, tanto `.ZIP` como repositorios públicos de GitHub (`https://github.com/...git`) se descargan y verifican de forma atómica.
 
 ### 1. Desplegar un Frontend (HTML, React, Vue, Vite, Angular)
 
@@ -312,7 +319,12 @@ Pensado para teléfonos que funcionan como mini-servidores 24/7 en comercios u h
 - **Failback en Modo Ciego (Single-Radio)**: en dispositivos de una sola antena Wi-Fi (como Moto G8) que no pueden emitir Hotspot y buscar router a la vez, puedes configurar intervalos de sondeo (**5, 10, 15 o 30 minutos**): apaga el Hotspot durante una ventana de **30 segundos**, comprueba si volvió el router y se reconecta automáticamente.
 - **Badge en tiempo real**: indica en vivo si la radio está en modo normal (`STA`), en modo emergencia (`SoftAP`) o sondeando router.
 
-### 4️⃣ Pestaña **📊 4. Recursos (CPU / RAM / Disco) y Modal por App**
+- **📡 Supervivencia de Red Wi-Fi**: failover automático a Hotspot Root y failback en Modo Ciego para hardware single-radio.
+- **🛡️ Seguridad del Panel de Control y Sesiones**:
+  - Interruptor **Acceso remoto a `/_control/` por Túnel** (bloqueado por defecto con `403` frente a tráfico Cloudflare para aislar la administración a tu LAN `:4000`).
+  - **Cambio de contraseña admin** y **Rotación de tokens** (invalida todas las sesiones anteriores al instante).
+
+### 4️⃣ Pestaña **📊 4. Recursos (CPU / RAM / Disco), OTA y Backup**
 
 Tanto desde esta pestaña (actualizada en vivo cada 2 segundos) como desde el botón **📊 Recursos** de cualquier app, puedes inspeccionar y modificar el uso de hardware en tiempo real:
 
@@ -333,18 +345,23 @@ Tanto desde esta pestaña (actualizada en vivo cada 2 segundos) como desde el bo
 - **💾 Cuota Máxima de Disco (`maxDiskMb`)**: cuota de referencia (`Sin tope fijo`, `100 MB`, `250 MB`, `500 MB`, `1024 MB`, `2048 MB`) para visualizar espacio libre en cuota.
 - **⏸️ Pausar / ▶️ Reanudar Proceso**: detiene temporalmente una aplicación sin borrarla para liberar toda su RAM y CPU al instante, y permite reanudarla cuando quieras.
 
+#### 📲 Actualización OTA In-App y Backup Completo (`.ZIP`)
+
+- **📲 Actualización OTA de CajitaPaaS (APK)**: consulta `version.json` en GitHub Releases, descarga la nueva APK verificando obligatoriamente su firma criptográfica **SHA-256** en tiempo constante e instala vía `PackageInstaller` / `FileProvider` sin borrar tus apps, `.env`, MariaDB ni credenciales.
+- **🧳 Exportar / Restaurar Backup Completo (`.ZIP`)**: descarga o restaura en 1 clic un paquete unificado con `projects.json`, todas las carpetas de tus aplicaciones (`apps/`) y los volcados `.sql` de todas tus bases de datos MariaDB (`databases/`).
+
 ---
 
 ## 🔌 Puertos Expuestos y Conexión Frontend ↔ API
 
 Cuando tus aplicaciones están encendidas, **CPS** organiza los puertos en tu red local Wi-Fi y en el Túnel Público de Cloudflare:
 
-| Servicio / Rol               | Puerto en Red Local (Wi-Fi)                                  | Ruta en Túnel Público (`https://...`) | Descripción                                                                                      |
-| :--------------------------- | :----------------------------------------------------------- | :------------------------------------ | :----------------------------------------------------------------------------------------------- |
-| **🎨 Frontend / Fullstack**  | **`:8080`** _(y **`:80`** automático en Android con Root)_   | `/` _(Raíz del enlace)_               | Sirve tu interfaz web, SPA compilada o sistema Fullstack.                                        |
-| **⚙️ Backend / API**         | **`:3001`**, **`:3003`**, etc. _(y proxy en `:8080/api/`)_   | `/api/*` _(o rutas configuradas)_     | Cada backend escucha en un puerto dedicado en la LAN y queda enrutado en `:8080` según su **Ruta Web Pública**. |
-| **🛠️ Panel de Control CPS**  | **`:4000`**                                                  | `/_control/`                          | Panel administrativo protegido por contraseña maestra y token de sesión.                         |
-| **🗄️ Base de Datos MariaDB** | **`:3306`** y **`:13306`** _(puente hacia `:13307` interno)_ | _Solo Red Local (LAN)_                | Acceso directo SQL para DBeaver/MySQL Workbench (cuando Modo PC está activo) y backends locales. |
+| Servicio / Rol               | Puerto en Red Local (Wi-Fi)                                  | Ruta en Túnel Público (`https://...`)                     | Descripción                                                                                                      |
+| :--------------------------- | :----------------------------------------------------------- | :-------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------- |
+| **🎨 Frontend / Fullstack**  | **`:8080`** _(y **`:80`** automático en Android con Root)_   | `/` _(Raíz del enlace)_                                   | Sirve tu interfaz web, SPA compilada o sistema Fullstack.                                                        |
+| **⚙️ Backend / API**         | **`:3001`**, **`:3003`**, etc. _(y proxy en `:8080/api/`)_   | `/api/*` _(o rutas configuradas)_                         | Cada backend escucha en un puerto dedicado en la LAN y queda enrutado en `:8080` según su **Ruta Web Pública**.  |
+| **🛠️ Panel de Control CPS**  | **`:4000`**                                                  | `/_control/` _(aislado por defecto; requiere opt-in LAN)_ | Panel administrativo protegido por `PBKDF2`, tokens Bearer `HMAC-SHA256`, rate-limiting (`429`) y CORS estricto. |
+| **🗄️ Base de Datos MariaDB** | **`:3306`** y **`:13306`** _(puente hacia `:13307` interno)_ | _Solo Red Local (LAN)_                                    | Acceso directo SQL para DBeaver/MySQL Workbench (cuando Modo PC está activo) y backends locales.                 |
 
 ### 🌐 Diferencia entre Puerto Directo (`IP:Puerto`) y Gateway `:8080` / Túnel Cloudflare
 
@@ -411,7 +428,16 @@ Para ingenieros y desarrolladores que quieran entender o extender el funcionamie
 - **Cargador ELF en Memoria para Go (`cps_elf_host.c` → `libcps_elf_host.so`)**: dado que Android 10+ bloquea `execve` sobre binarios subidos a `filesDir`, este cargador C mapea en memoria anónima (`PROT_READ|PROT_WRITE` → `mprotect` estricto sin W+X simultáneo) los segmentos `PT_LOAD` de binarios estáticos `linux/arm64` (`ET_EXEC`/`ET_DYN`), construye el stack y vector auxiliar (`AT_PHDR`, `AT_PAGESZ`, `AT_HWCAP`, `AT_RANDOM`), instala `SIGSYS -> -ENOSYS`, adapta el fallback DNS y transfiere control al entrypoint `_start`.
 - **Parcheo de DNS y TLS en `cloudflared`**: el workflow de compilación parchea `libcloudflared.so` reemplazando el fallback DNS `127.0.0.1:53` por `1.1.1.1:0053`, y `PaaSRuntimeService` genera un bundle `cacerts.pem` a partir de los certificados raíz del sistema Android para validar TLS sin errores.
 - **Preloader Node (`cps_node_preload.cjs`)**: parchea `Module._resolveFilename` y `Module.globalPaths` para compartir módulos globales y las dependencias instaladas bajo `cps_shared_node_modules`.
-- **Pipeline de Compilación Automática (`.github/workflows/build-apk.yml`)**: compila en `ubuntu-24.04` usando contenedores `alpine:3.20` + QEMU ARM64 para construir los paquetes nativos, compilar `libcps_dotnet_host.so` y `libcps_elf_host.so` (con prueba de ejecución ARM64 en QEMU), generar la APK con Gradle 8.9 (AGP 8.5 / JDK 17) y publicarla en Artifacts y Releases.
+- **Pipeline de Compilación Release y OTA (`.github/workflows/build-apk.yml`)**: compila en `ubuntu-24.04` usando contenedores `alpine:3.20` + QEMU ARM64 para construir los paquetes nativos, compilar `libcps_dotnet_host.so` y `libcps_elf_host.so` (con prueba de ejecución ARM64 en QEMU), firmar el **APK Release (`assembleRelease`)** con el Keystore persistente desde GitHub Secrets (`ANDROID_KEYSTORE_BASE64`), verificar la firma con `apksigner` y publicar el `.apk`, su `.sha256` y `version.json` en Artifacts y GitHub Releases (conservando las últimas 5 versiones).
+
+---
+
+## 🔒 Arquitectura de Seguridad (DevSecOps)
+
+- **Almacenamiento cifrado con Android Keystore**: todas las credenciales (`hash` PBKDF2, secreto HMAC, `db_custom_pass`, tokens de Cloudflare y proyectos) se guardan en `EncryptedSharedPreferences` (`AES256-SIV` / `AES256-GCM`) con migración automática desde preferencias legadas.
+- **Autenticación y Anti-Fuerza Bruta**: hashing con `PBKDF2WithHmacSHA256` (120.000 iteraciones, salt aleatorio de 16 bytes), comparación en tiempo constante (`MessageDigest.isEqual`), tokens Bearer firmados `HMAC-SHA256` con TTL de 12 h y versionado para revocación inmediata, más bloqueo progresivo (`429 Too Many Requests`) tras intentos fallidos.
+- **Aislamiento de Plano de Control**: en el Gateway `:8080`, cualquier tráfico entrante vía túnel público (`CF-Connecting-IP`, `X-Forwarded-For`, host externo) recibe `403 Forbidden` en `/_control/*` y `/api/v1/*` salvo opt-in explícito desde la red LAN.
+- **CORS estricto e Integridad de Archivos**: allowlist de `Origin` (LAN y dominio de túnel autorizado) con `Vary: Origin`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` y `Cache-Control: no-store`. Extracción `.ZIP`/`.tgz` endurecida contra **ZipSlip** (`+ File.separator`), symlinks, caracteres de control y **Zip Bombs** (máx. 5.000 entradas, 250 MB descomprimidos y ratio 100:1), además de validación estricta de nombres de app, identificadores SQL y variables `.env`.
 
 ---
 
@@ -419,21 +445,25 @@ Para ingenieros y desarrolladores que quieran entender o extender el funcionamie
 
 ### Aplicación Android Nativa (`android/`)
 
-- [`android/app/build.gradle.kts`](android/app/build.gradle.kts): configuración de SDK (`compileSdk 34`, `minSdk 28`, `targetSdk 34`), filtro `arm64-v8a` y `useLegacyPackaging` para librerías nativas.
-- [`android/app/src/main/AndroidManifest.xml`](android/app/src/main/AndroidManifest.xml): permisos de red, Wi-Fi, ubicación, WakeLock, `FOREGROUND_SERVICE_SPECIAL_USE`, `extractNativeLibs="true"` y tráfico cleartext local.
-- [`android/app/src/main/java/com/cajitapaas/ui/MainActivity.kt`](android/app/src/main/java/com/cajitapaas/ui/MainActivity.kt): pantalla principal con WebView del panel en `:4000`, selector de archivos `.ZIP`/`.SQL` y solicitud de exención de batería y notificaciones.
+- [`android/app/build.gradle.kts`](android/app/build.gradle.kts): configuración de SDK (`compileSdk 34`, `minSdk 28`, `targetSdk 34`), firma `release` (`CPS_KEYSTORE_*`), versionado dinámico (`versionCode`/`versionName`), `BuildConfig.UPDATE_MANIFEST_URL`, `androidx.security:security-crypto`, filtro `arm64-v8a` y `useLegacyPackaging` para librerías nativas.
+- [`android/app/src/main/AndroidManifest.xml`](android/app/src/main/AndroidManifest.xml) y [`file_provider_paths.xml`](android/app/src/main/res/xml/file_provider_paths.xml): permisos de red, Wi-Fi, WakeLock, `FOREGROUND_SERVICE_SPECIAL_USE`, `REQUEST_INSTALL_PACKAGES`, `FileProvider` para OTA y `extractNativeLibs="true"`.
+- [`android/app/src/main/java/com/cajitapaas/ui/MainActivity.kt`](android/app/src/main/java/com/cajitapaas/ui/MainActivity.kt): pantalla principal con WebView del panel en `:4000`, banner nativo de actualización OTA, selector de archivos `.ZIP`/`.SQL` y solicitud de exención de batería y notificaciones.
+- [`android/app/src/main/java/com/cajitapaas/core/SecurePrefsManager.kt`](android/app/src/main/java/com/cajitapaas/core/SecurePrefsManager.kt) y [`SecurityUtils.kt`](android/app/src/main/java/com/cajitapaas/core/SecurityUtils.kt): almacenamiento cifrado `EncryptedSharedPreferences` (Android Keystore), `PBKDF2WithHmacSHA256`, tokens `HMAC-SHA256`, comparación en tiempo constante y validación anti-ZipSlip / inyección.
+- [`android/app/src/main/java/com/cajitapaas/core/AppSelfUpdater.kt`](android/app/src/main/java/com/cajitapaas/core/AppSelfUpdater.kt): verificador y descargador OTA in-app con validación obligatoria SHA-256 e instalación vía `PackageInstaller` / `FileProvider`.
 - [`android/app/src/main/java/com/cajitapaas/core/PaaSRuntimeService.kt`](android/app/src/main/java/com/cajitapaas/core/PaaSRuntimeService.kt): servicio persistente en primer plano con WakeLock/WifiLock, pulso keep-alive, ciclo de `cloudflared`, bundle TLS (`cacerts.pem`) y redirección Root de `:80 -> :8080`.
-- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt): servidor HTTP Kotlin nativo multipuerto (`:4000` Control Plane, `:8080` Gateway, `:3001+` por app), proxy inverso, gestión de procesos Node.js/.NET 10, Watchdog, editor `.env`/`appsettings.json` (JSONC), instalador NPM, export/import `.SQL` y telemetría/control de recursos (`/proc/<pid>`, RAM, CPU, disco).
-- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt): ciclo de vida del motor MariaDB 10.11 Alpine ARM64, puente TCP `:3306`/`:13306`, extracción rápida de bundles (`.alpine_mariadb_*` / `.alpine_dotnet10_*`) y métricas de PID/tamaño de datos.
+- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedControlPlaneServer.kt): servidor HTTP Kotlin nativo multipuerto (`:4000` Control Plane, `:8080` Gateway con aislamiento de túnel, `:3001+` por app), autenticación Bearer, rate limiting (`429`), despliegue atómico con staging/preservación/rollback, backup completo `.ZIP`, proxy inverso, gestión de procesos Node.js/.NET 10/Go, Watchdog, editor `.env`/`appsettings.json` (JSONC), instalador NPM, export/import `.SQL` y telemetría/control de recursos.
+- [`android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt`](android/app/src/main/java/com/cajitapaas/core/EmbeddedDatabaseEngine.kt): ciclo de vida del motor MariaDB 10.11 Alpine ARM64, puente TCP `:3306`/`:13306`, extracción segura de bundles, validación estricta de identificadores SQL y métricas de PID/tamaño de datos.
 - [`android/app/src/main/java/com/cajitapaas/core/NetworkFailoverManager.kt`](android/app/src/main/java/com/cajitapaas/core/NetworkFailoverManager.kt): máquina de estados para Supervivencia Wi-Fi (Failover a Hotspot AP y Failback con sondeo en Modo Ciego para hardware single-radio).
 - [`android/app/src/main/java/com/cajitapaas/core/RootDetector.kt`](android/app/src/main/java/com/cajitapaas/core/RootDetector.kt) y [`RootShellUtils.kt`](android/app/src/main/java/com/cajitapaas/core/RootShellUtils.kt): detección de `su`/cgroups y utilidad segura para ejecutar comandos `su -c` con timeout y lectura concurrente de streams.
 
 ### Panel de Control Web (`control-plane/`)
 
-- [`control-plane/public/index.html`](control-plane/public/index.html) y [`control-plane/public/app.js`](control-plane/public/app.js): interfaz completa (login/setup, 4 pestañas, consola en vivo, editor `.env`/`appsettings.json`, gestor NPM, DBeaver/SQL, Cloudflare Tunnel, Supervivencia Wi-Fi, Monitor de Recursos y modal por app).
-- [`control-plane/server.js`](control-plane/server.js) y [`control-plane/preview-server.js`](control-plane/preview-server.js): servidor Control Plane en Node.js (con `pm2`, `simple-git`, `express`, `mysql2`) y servidor local de vista previa UI en PC.
+- [`control-plane/public/index.html`](control-plane/public/index.html) y [`control-plane/public/app.js`](control-plane/public/app.js): interfaz completa (login/setup, 4 pestañas, modo de actualización in-place vs limpia, OTA in-app, backup/restore `.ZIP`, seguridad de sesiones/túnel, consola en vivo, editor `.env`/`appsettings.json`, gestor NPM, DBeaver/SQL, Cloudflare Tunnel, Supervivencia Wi-Fi, Monitor de Recursos y modal por app).
+- [`control-plane/server.js`](control-plane/server.js) y [`control-plane/preview-server.js`](control-plane/preview-server.js): servidor Control Plane en Node.js (con `pm2`, `simple-git`, `express`, `mysql2`, preservación de estado Blue/Green, CORS estricto y aislamiento de túnel) y servidor local de vista previa UI en PC.
 
-### Guías de Despliegue por Rol (`docs/`)
+### Guías de Despliegue, Seguridad y OTA (`docs/`)
+
+- [`docs/actualizaciones-ota-y-seguridad.md`](docs/actualizaciones-ota-y-seguridad.md): configuración única de Keystore Release en GitHub Secrets, migración desde APK Debug previa y aislamiento del túnel.
 
 - [`docs/guia-frontend.md`](docs/guia-frontend.md): guía dedicada para aplicaciones **Frontend** (build estático/SPA, detección automática de carpetas, CORS y puente `/api`).
 - [`docs/guia-backend-api.md`](docs/guia-backend-api.md): guía dedicada para **Backend / API** en Node.js, .NET 10 y Go `linux/arm64` (incluyendo rutas múltiples por coma en Gateway `:8080` / Cloudflare, `PUBLIC_BASE_URL` y Watchdog).
