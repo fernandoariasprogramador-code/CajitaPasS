@@ -221,27 +221,30 @@ class MainActivity : Activity() {
 
     @SuppressLint("BatteryLife")
     private fun promptBatteryAndXosExemptionIfNeeded() {
+        if (isFinishing || isDestroyed) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val isIgnoringDoze = pm.isIgnoringBatteryOptimizations(packageName)
         val prefs = getSharedPreferences("cps_battery_guard", Context.MODE_PRIVATE)
         val xosGuideShown = prefs.getBoolean("xos_bg_guide_shown", false)
 
         if (!isIgnoringDoze) {
-            AlertDialog.Builder(this)
-                .setTitle("Mantener activo con pantalla apagada")
-                .setMessage(
-                    "Para evitar que Android/XOS suspenda la app al apagar la pantalla, " +
-                    "permití la ejecución sin restricciones de batería."
-                )
-                .setPositiveButton("Permitir") { _, _ ->
-                    runCatching {
-                        startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                            data = Uri.parse("package:$packageName")
-                        })
+            runCatching {
+                AlertDialog.Builder(this)
+                    .setTitle("Mantener activo con pantalla apagada")
+                    .setMessage(
+                        "Para evitar que Android/XOS suspenda la app al apagar la pantalla, " +
+                        "permití la ejecución sin restricciones de batería."
+                    )
+                    .setPositiveButton("Permitir") { _, _ ->
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                                data = Uri.parse("package:$packageName")
+                            })
+                        }
                     }
-                }
-                .setNegativeButton("Luego", null)
-                .show()
+                    .setNegativeButton("Luego", null)
+                    .show()
+            }
             return
         }
 
@@ -251,21 +254,23 @@ class MainActivity : Activity() {
 
         if (isTranssionXos && !xosGuideShown) {
             prefs.edit().putBoolean("xos_bg_guide_shown", true).apply()
-            AlertDialog.Builder(this)
-                .setTitle("Ajuste requerido en XOS 15")
-                .setMessage(
-                    "XOS puede congelar procesos en pantalla apagada aunque Doze esté desactivado. " +
-                    "En la pantalla siguiente entrá a Batería y elegí \"Sin restricciones\"."
-                )
-                .setPositiveButton("Abrir ajustes") { _, _ ->
-                    runCatching {
-                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.parse("package:$packageName")
-                        })
+            runCatching {
+                AlertDialog.Builder(this)
+                    .setTitle("Ajuste requerido en XOS 15")
+                    .setMessage(
+                        "XOS puede congelar procesos en pantalla apagada aunque Doze esté desactivado. " +
+                        "En la pantalla siguiente entrá a Batería y elegí \"Sin restricciones\"."
+                    )
+                    .setPositiveButton("Abrir ajustes") { _, _ ->
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.parse("package:$packageName")
+                            })
+                        }
                     }
-                }
-                .setNegativeButton("Omitir", null)
-                .show()
+                    .setNegativeButton("Omitir", null)
+                    .show()
+            }
         }
     }
 

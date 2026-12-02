@@ -36,7 +36,10 @@ class PaaSRuntimeService : Service() {
     }
 
     private val serviceJob = SupervisorJob()
-    private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Excepción no controlada en serviceScope", throwable)
+    }
+    private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob + coroutineExceptionHandler)
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -63,15 +66,28 @@ class PaaSRuntimeService : Service() {
     private fun ensureForegroundNotification(statusText: String) {
         lastNotificationText = statusText
         val notif = buildNotification(statusText)
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIFICATION_ID, notif)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIFICATION_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIFICATION_ID, notif)
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "No se pudo promover a ForegroundService en este contexto: ${err.message}")
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                File(filesDir, "last_crash.log").writeText(
+                    "${java.util.Date()} [${thread.name}]\n${Log.getStackTraceString(throwable)}"
+                )
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         createNotificationChannel()
         ensureForegroundNotification("Inicializando motor PaaS...")
         acquireHardwareLocks()
@@ -400,34 +416,42 @@ class PaaSRuntimeService : Service() {
     }
 
     private fun acquireHardwareLocks() {
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "CajitaPaaS::CpuEngineWakeLock"
-        ).apply {
-            setReferenceCounted(false)
-            acquire()
-        }
+        runCatching {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+            wakeLock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "CajitaPaaS::CpuEngineWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(10 * 60 * 1000L)
+            }
 
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val wifiLockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val wifiLockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiManager.createWifiLock(wifiLockMode, "CajitaPaaS::LowLatencyIngressLock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            Log.i(TAG, "WakeLock (CPU) y WifiLock (Low Latency) adquiridos.")
+        }.onFailure { err ->
+            Log.w(TAG, "No se pudieron adquirir hardware locks: ${err.message}")
         }
-        wifiLock = wifiManager.createWifiLock(wifiLockMode, "CajitaPaaS::LowLatencyIngressLock").apply {
-            setReferenceCounted(false)
-            acquire()
-        }
-        Log.i(TAG, "WakeLock (CPU) y WifiLock (Low Latency) adquiridos.")
     }
 
     private suspend fun bootPaaSEngine() = withContext(Dispatchers.IO) {
-        val tier = RootDetector.detectOptimalTier()
-        Log.i(TAG, "Arquitectura detectada: $tier (Motor MariaDB Alpine ARM64 activo)")
-        embeddedServer?.start()
-        ensureTunnelRunning()
+        runCatching {
+            val tier = RootDetector.detectOptimalTier()
+            Log.i(TAG, "Arquitectura detectada: $tier (Motor MariaDB Alpine ARM64 activo)")
+            embeddedServer?.start()
+            ensureTunnelRunning()
+        }.onFailure { err ->
+            Log.e(TAG, "Error en bootPaaSEngine", err)
+        }
     }
 
     private fun createNotificationChannel() {
@@ -473,14 +497,8 @@ class PaaSRuntimeService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        runCatching {
-            val restartIntent = Intent(applicationContext, PaaSRuntimeService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                applicationContext.startForegroundService(restartIntent)
-            } else {
-                applicationContext.startService(restartIntent)
-            }
-        }
+        // android:stopWithTask="false" + START_STICKY mantienen el servicio sin forzar un
+        // startForegroundService() en segundo plano (que en Android 14/15 lanza ForegroundServiceStartNotAllowedException).
         super.onTaskRemoved(rootIntent)
     }
 
@@ -493,8 +511,8 @@ class PaaSRuntimeService : Service() {
         runCatching { cloudflaredProcess?.destroyForcibly() }
         cloudflaredProcess = null
         runtimeProcess?.destroy()
-        wakeLock?.let { if (it.isHeld) it.release() }
-        wifiLock?.let { if (it.isHeld) it.release() }
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
         super.onDestroy()
     }
 
