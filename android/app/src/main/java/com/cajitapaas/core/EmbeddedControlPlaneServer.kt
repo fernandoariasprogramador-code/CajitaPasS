@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
@@ -1544,53 +1545,59 @@ class EmbeddedControlPlaneServer(
     }
 
     private fun handleDedicatedAppClient(appName: String, appPort: Int, socket: Socket) {
-        socket.use { client ->
-            client.soTimeout = 60_000
-            val input = BufferedInputStream(client.getInputStream(), 16 * 1024)
-            val out = client.getOutputStream()
+        try {
+            socket.use { client ->
+                client.soTimeout = 60_000
+                val input = BufferedInputStream(client.getInputStream(), 16 * 1024)
+                val out = client.getOutputStream()
 
-            val requestLine = readHeaderLine(input) ?: return
-            val parts = requestLine.split(" ")
-            if (parts.size < 2) return
-            val method = parts[0]
-            val fullUri = parts[1]
-            val rawPath = fullUri.substringBefore("?")
+                val requestLine = readHeaderLine(input) ?: return
+                val parts = requestLine.split(" ")
+                if (parts.size < 2) return
+                val method = parts[0]
+                val fullUri = parts[1]
+                val rawPath = fullUri.substringBefore("?")
 
-            val headerLines = mutableListOf<String>()
-            var contentLength = 0L
-            while (true) {
-                val line = readHeaderLine(input) ?: break
-                if (line.isEmpty()) break
-                headerLines.add(line)
-                val idx = line.indexOf(':')
-                if (idx > 0 && line.substring(0, idx).trim().equals("content-length", ignoreCase = true)) {
-                    contentLength = line.substring(idx + 1).trim().toLongOrNull() ?: 0L
+                val headerLines = mutableListOf<String>()
+                var contentLength = 0L
+                while (true) {
+                    val line = readHeaderLine(input) ?: break
+                    if (line.isEmpty()) break
+                    headerLines.add(line)
+                    val idx = line.indexOf(':')
+                    if (idx > 0 && line.substring(0, idx).trim().equals("content-length", ignoreCase = true)) {
+                        contentLength = line.substring(idx + 1).trim().toLongOrNull() ?: 0L
+                    }
                 }
-            }
 
-            if (method.equals("OPTIONS", ignoreCase = true)) {
-                sendDeployedAppCorsPreflightResponse(out)
-                runCatching { out.flush() }
-                return
-            }
-
-            val bodyBytes = if (contentLength > 0L) {
-                readFixedBytes(input, contentLength.coerceAtMost(30L * 1024L * 1024L).toInt())
-            } else ByteArray(0)
-
-            val internalNodePort = appPort + 10000
-            if (ensureAppNodeServerReady(appName, appPort)) {
-                val proxied = proxyToLocalNodeServer(internalNodePort, method, fullUri, rawPath, headerLines, bodyBytes, appName, appPort, out)
-                if (proxied) {
+                if (method.equals("OPTIONS", ignoreCase = true)) {
+                    sendDeployedAppCorsPreflightResponse(out)
                     runCatching { out.flush() }
-                    runCatching { client.shutdownOutput() }
                     return
                 }
-            }
 
-            serveDeployedAppFile(appName, appPort, rawPath, out)
-            runCatching { out.flush() }
-            runCatching { client.shutdownOutput() }
+                val bodyBytes = if (contentLength > 0L) {
+                    readFixedBytes(input, contentLength.coerceAtMost(30L * 1024L * 1024L).toInt())
+                } else ByteArray(0)
+
+                val internalNodePort = appPort + 10000
+                if (ensureAppNodeServerReady(appName, appPort)) {
+                    val proxied = proxyToLocalNodeServer(internalNodePort, method, fullUri, rawPath, headerLines, bodyBytes, appName, appPort, out)
+                    if (proxied) {
+                        runCatching { out.flush() }
+                        runCatching { client.shutdownOutput() }
+                        return
+                    }
+                }
+
+                serveDeployedAppFile(appName, appPort, rawPath, out)
+                runCatching { out.flush() }
+                runCatching { client.shutdownOutput() }
+            }
+        } catch (e: IOException) {
+            Log.d(TAG, "Conexión cerrada por cliente en app '$appName' (:$appPort): ${e.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error inesperado atendiendo petición en app '$appName' (:$appPort)", e)
         }
     }
 
@@ -1773,6 +1780,7 @@ class EmbeddedControlPlaneServer(
         onHtmlServed: (() -> Unit)? = null
     ): Boolean {
         val startMs = System.currentTimeMillis()
+        var clientResponseStarted = false
         return try {
             Socket().use { backend ->
                 backend.soTimeout = 60_000
@@ -1864,6 +1872,7 @@ class EmbeddedControlPlaneServer(
                         }
                         append("\r\n")
                     }
+                    clientResponseStarted = true
                     clientOut.write(outHeader.toByteArray(Charsets.ISO_8859_1))
                     val raw404Bytes = buffered404.toByteArray()
                     if (raw404Bytes.isNotEmpty()) {
@@ -1893,6 +1902,7 @@ class EmbeddedControlPlaneServer(
                     }
                     append("\r\n")
                 }
+                clientResponseStarted = true
                 clientOut.write(outHeader.toByteArray(Charsets.ISO_8859_1))
                 val buf = ByteArray(16 * 1024)
                 while (true) {
@@ -1929,6 +1939,10 @@ class EmbeddedControlPlaneServer(
                 true
             }
         } catch (e: Exception) {
+            if (clientResponseStarted) {
+                Log.d(TAG, "Cliente cerró la conexión durante la respuesta de '$appName' ($rawPath): ${e.message}")
+                return true
+            }
             if (allowPrefixRetry) {
                 val dur = (System.currentTimeMillis() - startMs).toInt()
                 enqueueApiHttpError(
@@ -2025,7 +2039,8 @@ class EmbeddedControlPlaneServer(
     // Atiende peticiones en el puerto 8080 (Gateway local y destino del Túnel Cloudflare).
     // Aisla /_control/* y APIs administrativas del tráfico público por túnel salvo opt-in explícito.
     private fun handleGatewayClient(socket: Socket) {
-        socket.use { client ->
+        try {
+            socket.use { client ->
             client.soTimeout = 180_000
             val remoteIp = client.inetAddress?.hostAddress?.removePrefix("::ffff:") ?: ""
             val input = BufferedInputStream(client.getInputStream(), 32 * 1024)
@@ -2221,6 +2236,11 @@ class EmbeddedControlPlaneServer(
 
             runCatching { out.flush() }
             runCatching { client.shutdownOutput() }
+            }
+        } catch (e: IOException) {
+            Log.d(TAG, "Conexión cerrada por cliente en Gateway (:8080): ${e.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error inesperado atendiendo petición en Gateway (:8080)", e)
         }
     }
 
@@ -2404,11 +2424,10 @@ class EmbeddedControlPlaneServer(
         if (targetFile.exists() && targetFile.isFile) {
             val mime = resolveMimeType(targetFile.name)
             val isHtml = mime.startsWith("text/html")
-            val bytes = if (isHtml) {
+            val htmlBytes = if (isHtml) {
                 injectCpsApiBridgeIntoHtml(targetFile.readText(Charsets.UTF_8), appName).toByteArray(Charsets.UTF_8)
-            } else {
-                targetFile.readBytes()
-            }
+            } else null
+            val contentLen = htmlBytes?.size?.toLong() ?: targetFile.length()
             if (isHtml && trackHeaders != null) {
                 val appInfo = loadSavedProjects().optJSONObject(appName)
                 maybeEnqueueGatewayPageview(appName, appInfo, trackFullPath, trackHeaders, trackClientIp)
@@ -2416,7 +2435,7 @@ class EmbeddedControlPlaneServer(
             val header = buildString {
                 append("HTTP/1.1 200 OK\r\n")
                 append("Content-Type: $mime\r\n")
-                append("Content-Length: ${bytes.size}\r\n")
+                append("Content-Length: $contentLen\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n")
                 append("Access-Control-Allow-Headers: *\r\n")
@@ -2424,7 +2443,13 @@ class EmbeddedControlPlaneServer(
                 append("Connection: close\r\n\r\n")
             }
             out.write(header.toByteArray(Charsets.UTF_8))
-            out.write(bytes)
+            if (htmlBytes != null) {
+                out.write(htmlBytes)
+            } else {
+                targetFile.inputStream().use { input ->
+                    input.copyTo(out, 16 * 1024)
+                }
+            }
         } else {
             // Si es un servicio Backend sin archivo estático coincidente, devolver JSON estructurado
             val projects = loadSavedProjects()
@@ -2533,7 +2558,8 @@ class EmbeddedControlPlaneServer(
     }
 
     private fun handleClient(socket: Socket) {
-        socket.use { client ->
+        try {
+            socket.use { client ->
             client.soTimeout = 180_000
             val remoteIp = client.inetAddress?.hostAddress?.removePrefix("::ffff:") ?: ""
             val input = BufferedInputStream(client.getInputStream(), 32 * 1024)
@@ -2618,6 +2644,11 @@ class EmbeddedControlPlaneServer(
                     // Esperar FIN del cliente
                 }
             }
+            }
+        } catch (e: IOException) {
+            Log.d(TAG, "Conexión cerrada por cliente en Control Plane (:4000): ${e.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error inesperado atendiendo petición en Control Plane (:4000)", e)
         }
     }
 
@@ -3625,17 +3656,21 @@ class EmbeddedControlPlaneServer(
             }
 
             executor.execute {
-                runCatching { dbEngine.applyInnoDbBufferPoolSize(innoDbBufferMb) }
-                val keys = projectsObj.keys()
-                while (keys.hasNext()) {
-                    val appName = keys.next()
-                    val info = projectsObj.optJSONObject(appName) ?: continue
-                    val p = info.optInt("activePort", 3001)
-                    if (appProcesses.containsKey(appName)) {
-                        appRestartCounts[appName] = 0
-                        appProcesses.remove(appName)?.let { runCatching { it.destroyForcibly() } }
-                        startAppNodeProcessIfPresent(appName, p)
+                runCatching {
+                    dbEngine.applyInnoDbBufferPoolSize(innoDbBufferMb)
+                    val keys = projectsObj.keys()
+                    while (keys.hasNext()) {
+                        val appName = keys.next()
+                        val info = projectsObj.optJSONObject(appName) ?: continue
+                        val p = info.optInt("activePort", 3001)
+                        if (appProcesses.containsKey(appName)) {
+                            appRestartCounts[appName] = 0
+                            appProcesses.remove(appName)?.let { runCatching { it.destroyForcibly() } }
+                            startAppNodeProcessIfPresent(appName, p)
+                        }
                     }
+                }.onFailure { err ->
+                    Log.e(TAG, "Error aplicando configuración de Modo Experto en segundo plano", err)
                 }
             }
 
