@@ -1173,6 +1173,7 @@ async function loadProjects() {
       const maxRamMb = slotInfo.maxRamMb || defaultMaxRam;
       const restartCount = slotInfo.restartCount || 0;
       const missingDeps = Array.isArray(slotInfo.missingDependencies) ? slotInfo.missingDependencies : [];
+      const lanOnly = Boolean(slotInfo.lanOnly);
       const escApp = escapeResHtml(baseAppName);
       const escRoute = escapeResHtml(route);
 
@@ -1188,6 +1189,10 @@ async function loadProjects() {
           ? `<button type="button" class="btn-open-deps" data-app="${escApp}" style="background:rgba(255,179,0,0.2);border:1px solid var(--amber);color:#ffd54f;padding:0.15rem 0.55rem;border-radius:6px;font-size:0.74rem;font-weight:800;margin-left:0.4rem;cursor:pointer;">⚠️ Faltan ${missingDeps.length} dependencias (Autorizar)</button>`
           : '';
 
+      const lanOnlyBadge = lanOnly
+        ? '<span style="background:rgba(255,179,0,0.2);border:1px solid var(--amber);color:#ffd54f;padding:0.15rem 0.5rem;border-radius:6px;font-size:0.74rem;font-weight:800;margin-left:0.4rem;">🔒 SOLO LAN PRIVADA</span>'
+        : '';
+
       const item = document.createElement('div');
       item.className = 'app-item';
       item.innerHTML = `
@@ -1195,7 +1200,7 @@ async function loadProjects() {
           <span class="live-dot"></span>
           <div>
             <div class="app-item-name" style="display:flex;align-items:center;flex-wrap:wrap;gap:0.25rem;">
-              ${escApp} ${roleBadge} ${missingDepsBadge}
+              ${escApp} ${roleBadge} ${lanOnlyBadge} ${missingDepsBadge}
             </div>
             <div class="app-item-meta">
               URL Principal: <a href="${primaryUrl}" target="_blank" rel="noopener" style="color:var(--accent-mint);font-weight:800;font-family:monospace;">${primaryUrl}</a>
@@ -1260,6 +1265,16 @@ async function loadProjects() {
             title="Elegir o personalizar la Ruta Web Pública en Gateway :8080 / Cloudflare"
           >
             🛣️ Ruta
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-small btn-toggle-lan-only"
+            data-app="${escApp}"
+            data-lan-only="${lanOnly ? '1' : '0'}"
+            style="${lanOnly ? 'background:rgba(255,179,0,0.18);border-color:var(--amber);color:#ffd54f;' : 'border-color:rgba(0,229,163,0.45);color:var(--accent-mint);'}"
+            title="${lanOnly ? 'Exposición pública deshabilitada (solo LAN privada). Tocá para volver a permitir acceso externo.' : 'Visible hacia afuera por Túnel/Internet. Tocá para restringir solo a la LAN privada.'}"
+          >
+            ${lanOnly ? '🔒 Solo LAN' : '🌐 Pública: ON'}
           </button>
           <button
             type="button"
@@ -1338,6 +1353,31 @@ async function loadProjects() {
 
     appsListContainer.querySelectorAll('.btn-edit-route').forEach((btn) => {
       btn.addEventListener('click', () => openRouteEditorModal(btn.dataset.app, btn.dataset.route));
+    });
+
+    appsListContainer.querySelectorAll('.btn-toggle-lan-only').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const app = btn.dataset.app;
+        const currentlyLanOnly = btn.dataset.lanOnly === '1';
+        const nextLanOnly = !currentlyLanOnly;
+        btn.disabled = true;
+        btn.textContent = '⏳ Guardando...';
+        try {
+          const res = await fetch(`./api/v1/projects/${encodeURIComponent(app)}/lan-only`, {
+            method: 'POST',
+            headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lanOnly: nextLanOnly })
+          });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            alert(d.error || 'No se pudo cambiar la visibilidad de red');
+          }
+          await loadProjects();
+        } catch (_err) {
+          alert('Error de conexión al cambiar la visibilidad de red');
+          btn.disabled = false;
+        }
+      });
     });
 
     appsListContainer.querySelectorAll('.btn-open-resources').forEach((btn) => {

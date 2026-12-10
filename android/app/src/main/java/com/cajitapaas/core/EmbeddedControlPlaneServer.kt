@@ -1624,6 +1624,7 @@ class EmbeddedControlPlaneServer(
                 val fullUri = parts[1]
                 val rawPath = fullUri.substringBefore("?")
 
+                val headers = mutableMapOf<String, String>()
                 val headerLines = mutableListOf<String>()
                 var contentLength = 0L
                 while (true) {
@@ -1631,9 +1632,24 @@ class EmbeddedControlPlaneServer(
                     if (line.isEmpty()) break
                     headerLines.add(line)
                     val idx = line.indexOf(':')
-                    if (idx > 0 && line.substring(0, idx).trim().equals("content-length", ignoreCase = true)) {
-                        contentLength = line.substring(idx + 1).trim().toLongOrNull() ?: 0L
+                    if (idx > 0) {
+                        val key = line.substring(0, idx).trim().lowercase()
+                        val value = line.substring(idx + 1).trim()
+                        headers[key] = value
+                        if (key == "content-length") {
+                            contentLength = value.toLongOrNull() ?: 0L
+                        }
                     }
+                }
+
+                val remoteIp = client.inetAddress?.hostAddress?.removePrefix("::ffff:") ?: ""
+                val isExternal = isPublicTunnelRequest(remoteIp, headers)
+                val isLanOnly = loadSavedProjects().optJSONObject(appName)?.optBoolean("lanOnly", false) == true
+                if (isLanOnly && isExternal) {
+                    sendLanOnlyForbiddenResponse(out, headers, appName, rawPath)
+                    runCatching { out.flush() }
+                    runCatching { client.shutdownOutput() }
+                    return
                 }
 
                 if (method.equals("OPTIONS", ignoreCase = true)) {
@@ -1665,6 +1681,38 @@ class EmbeddedControlPlaneServer(
         } catch (e: Exception) {
             Log.e(TAG, "Error inesperado atendiendo petición en app '$appName' (:$appPort)", e)
         }
+    }
+
+    private fun sendLanOnlyForbiddenResponse(
+        out: OutputStream,
+        headers: Map<String, String>,
+        appName: String,
+        rawPath: String
+    ) {
+        val accept = headers["accept"]?.lowercase() ?: ""
+        if (rawPath.startsWith("/api/") || accept.contains("application/json")) {
+            sendJson(
+                out,
+                403,
+                JSONObject()
+                    .put("error", "El servicio '$appName' está restringido exclusivamente a la red privada LAN.")
+                    .put("code", "LAN_ONLY_ACCESS")
+                    .toString(),
+                headers = headers,
+                isControlPlane = false
+            )
+            return
+        }
+        val html = """
+            <!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>Acceso restringido a LAN privada</title></head>
+            <body style="background:#0d131a;color:#f5f9fc;font-family:system-ui,sans-serif;text-align:center;padding:3rem;">
+              <h1 style="color:#ffb300;">🔒 Servicio solo disponible en red privada</h1>
+              <p>La solución <strong>${appName.replace("<", "&lt;")}</strong> tiene deshabilitada la exposición hacia afuera de la red LAN.</p>
+            </body></html>
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val hdr = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.size}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        out.write(hdr.toByteArray(Charsets.UTF_8))
+        out.write(html)
     }
 
     private fun isRemoteControlPlaneAllowed(): Boolean {
@@ -2250,6 +2298,12 @@ class EmbeddedControlPlaneServer(
             if (matchedApp != null) {
                 val (appName, routePrefix) = matchedApp
                 val appInfo = projects.optJSONObject(appName)
+                if (isPublicTunnel && appInfo?.optBoolean("lanOnly", false) == true) {
+                    sendLanOnlyForbiddenResponse(out, headers, appName, rawPath)
+                    runCatching { out.flush() }
+                    runCatching { client.shutdownOutput() }
+                    return
+                }
                 val appPort = appInfo?.optInt("activePort", 3001) ?: 3001
                 val internalNodePort = appPort + 10000
                 val effectiveClientIp = resolveEffectiveClientIp(remoteIp, headers, isGatewayPort = true)
@@ -3435,6 +3489,7 @@ class EmbeddedControlPlaneServer(
                 info.put("nodeRuntimeActive", nodeAlive)
                 info.put("missingDependencies", missingArr)
                 info.put("analyticsEnabled", isAnalyticsEnabledForApp(info))
+                info.put("lanOnly", info.optBoolean("lanOnly", false))
                 activeSlots.put(appName, info)
 
                 val color = info.optString("activeColor", "blue")
@@ -3614,6 +3669,43 @@ class EmbeddedControlPlaneServer(
                 )
             }
             return replyJson(400, JSONObject().put("error", "No se encontró el servicio").toString())
+        }
+
+        if (path.startsWith("/api/v1/projects/") && path.endsWith("/lan-only") && method == "POST") {
+            val rawName = path.removePrefix("/api/v1/projects/").removeSuffix("/lan-only").trim('/')
+            val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+            val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
+                ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
+            val projectsObj = loadSavedProjects()
+            val appInfo = projectsObj.optJSONObject(appName)
+                ?: return replyJson(404, JSONObject().put("error", "No se encontró el servicio '$appName'.").toString())
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: JSONObject()
+            val newLanOnly = if (json.has("lanOnly")) {
+                json.optBoolean("lanOnly", false)
+            } else {
+                !appInfo.optBoolean("lanOnly", false)
+            }
+            appInfo.put("lanOnly", newLanOnly)
+            projectsObj.put(appName, appInfo)
+            saveProjects(projectsObj)
+            appendAppLog(
+                appName,
+                if (newLanOnly) "[CPS-Security] 🔒 Acceso externo deshabilitado: '$appName' solo visible y accesible en red LAN privada."
+                else "[CPS-Security] 🌐 Acceso externo habilitado nuevamente para '$appName' (Gateway / Túnel)."
+            )
+            return replyJson(
+                200,
+                JSONObject()
+                    .put("status", "success")
+                    .put("appName", appName)
+                    .put("lanOnly", newLanOnly)
+                    .put(
+                        "message",
+                        if (newLanOnly) "'$appName' ahora es accesible únicamente en la red privada LAN."
+                        else "'$appName' volvió a quedar accesible desde el túnel público."
+                    )
+                    .toString()
+            )
         }
 
         if (path.startsWith("/api/v1/projects/") && path.endsWith("/route") && method == "POST") {
@@ -4753,6 +4845,9 @@ class EmbeddedControlPlaneServer(
                 slotInfo.put("analyticsEnabled", existing.optBoolean("analyticsEnabled"))
             } else {
                 slotInfo.put("analyticsEnabled", effectiveAppRole == "frontend" || effectiveAppRole == "fullstack")
+            }
+            if (existing?.has("lanOnly") == true) {
+                slotInfo.put("lanOnly", existing.optBoolean("lanOnly", false))
             }
 
             val prevSavedDb = existing?.optString("dbName")?.takeIf { it.isNotBlank() }
