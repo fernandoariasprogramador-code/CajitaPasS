@@ -106,6 +106,8 @@ class EmbeddedControlPlaneServer(
     private val appRestartCounts = ConcurrentHashMap<String, Int>()
     private val appWatchdogState = ConcurrentHashMap<String, String>()
     private val appStartTimes = ConcurrentHashMap<String, Long>()
+    private val appStartGenerations = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    private val deployLocks = ConcurrentHashMap<String, Any>()
     private val appCpuSamples = ConcurrentHashMap<String, Pair<Long, Long>>()
     @Volatile
     private var mariadbCpuSample: Pair<Long, Long>? = null
@@ -293,37 +295,73 @@ class EmbeddedControlPlaneServer(
      * Abre un ServerSocket real en `0.0.0.0:<appPort>` (ej. 3001) y, si el proyecto contiene
      * un Backend Node.js, .NET 10 o Go ARM64, levanta su proceso real supervisado por Watchdog.
      */
+    private fun nextAppGeneration(appName: String): Long {
+        return appStartGenerations.getOrPut(appName) { java.util.concurrent.atomic.AtomicLong(0L) }.incrementAndGet()
+    }
+
+    private fun currentAppGeneration(appName: String): Long {
+        return appStartGenerations[appName]?.get() ?: 0L
+    }
+
     private fun startDedicatedAppServer(appName: String, appPort: Int) {
         stopDedicatedAppServer(appName)
+        val gen = nextAppGeneration(appName)
         intentionallyStoppedApps.remove(appName)
         appRestartCounts[appName] = 0
         appWatchdogState[appName] = "starting"
         executor.execute {
+            if (currentAppGeneration(appName) != gen || intentionallyStoppedApps.contains(appName)) return@execute
             runCatching { startAppNodeProcessIfPresent(appName, appPort) }
                 .onFailure { err ->
-                    appWatchdogState[appName] = "error_start"
-                    appendAppLog(appName, "[CPS-Runtime] ❌ Error iniciando '$appName': ${err.javaClass.simpleName}: ${err.message}")
-                    Log.e(TAG, "Error iniciando '$appName'", err)
+                    if (currentAppGeneration(appName) == gen) {
+                        appWatchdogState[appName] = "error_start"
+                        appendAppLog(appName, "[CPS-Runtime] ❌ Error iniciando '$appName': ${err.javaClass.simpleName}: ${err.message}")
+                        Log.e(TAG, "Error iniciando '$appName'", err)
+                    }
                 }
         }
         thread(name = "CPS-App-$appName-$appPort") {
+            var boundSocket: ServerSocket? = null
+            for (attempt in 1..15) {
+                if (!isRunning || currentAppGeneration(appName) != gen || intentionallyStoppedApps.contains(appName)) {
+                    return@thread
+                }
+                try {
+                    val sock = ServerSocket()
+                    sock.reuseAddress = true
+                    sock.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), appPort), 50)
+                    boundSocket = sock
+                    break
+                } catch (bindErr: Exception) {
+                    if (attempt == 15) {
+                        Log.w(TAG, "No se pudo enlazar puerto $appPort para '$appName' tras 15 intentos: ${bindErr.message}")
+                        return@thread
+                    }
+                    runCatching { Thread.sleep(150) }
+                }
+            }
+            val sock = boundSocket ?: return@thread
+            if (currentAppGeneration(appName) != gen || intentionallyStoppedApps.contains(appName)) {
+                runCatching { sock.close() }
+                return@thread
+            }
             try {
-                val sock = ServerSocket()
-                sock.reuseAddress = true
-                sock.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), appPort), 50)
                 appServerSockets[appName] = sock
                 Log.i(TAG, "App '$appName' sirviendo en http://${getDeviceLanIp()}:$appPort")
-                while (isRunning && !sock.isClosed) {
+                while (isRunning && !sock.isClosed && currentAppGeneration(appName) == gen) {
                     val client = sock.accept() ?: break
                     executor.execute { handleDedicatedAppClient(appName, appPort, client) }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Servidor de app '$appName' en puerto $appPort finalizado: ${e.message}")
+            } finally {
+                runCatching { sock.close() }
             }
         }
     }
 
-    private fun stopDedicatedAppServer(appName: String) {
+    private fun stopDedicatedAppServer(appName: String, waitPortReleasePort: Int? = null) {
+        nextAppGeneration(appName)
         intentionallyStoppedApps.add(appName)
         appWatchdogState[appName] = "stopped"
         appServerSockets.remove(appName)?.let { sock ->
@@ -334,7 +372,17 @@ class EmbeddedControlPlaneServer(
             runCatching {
                 if (!proc.waitFor(1200, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                     proc.destroyForcibly()
+                    proc.waitFor(1000, java.util.concurrent.TimeUnit.MILLISECONDS)
                 }
+            }
+        }
+        if (waitPortReleasePort != null) {
+            val internalPort = waitPortReleasePort + 10000
+            for (i in 0 until 25) {
+                if (!isLocalPortOpen(internalPort, 60) && !isLocalPortOpen(waitPortReleasePort, 60)) {
+                    break
+                }
+                runCatching { Thread.sleep(100) }
             }
         }
     }
@@ -606,6 +654,11 @@ class EmbeddedControlPlaneServer(
         env["UV_THREADPOOL_SIZE"] = workerThreads.toString()
         env["HOME"] = appRoot.absolutePath
         env["TMPDIR"] = context.cacheDir.absolutePath
+        val icuDataPath = dbEngine.getIcuDataPath()
+        if (icuDataPath != null) {
+            env["ICU_DATA"] = icuDataPath
+            env["NODE_ICU_DATA"] = icuDataPath
+        }
 
         val projectDb = appConfig?.optString("dbName")?.takeIf { it.isNotBlank() }
             ?: appConfig?.optString("database")?.takeIf { it.isNotBlank() }
@@ -989,10 +1042,9 @@ class EmbeddedControlPlaneServer(
         if (cpuCoresLimit > 0) {
             env["DOTNET_PROCESSOR_COUNT"] = cpuCoresLimit.toString()
         }
-        val icuDataDir = File(dotnetRootPath, "icu_data")
-        val hasIcuData = icuDataDir.isDirectory && (icuDataDir.listFiles()?.any { it.name.endsWith(".dat") } == true)
-        if (hasIcuData) {
-            env["ICU_DATA"] = icuDataDir.absolutePath
+        val icuDataPath = dbEngine.getIcuDataPath()
+        if (icuDataPath != null) {
+            env["ICU_DATA"] = icuDataPath
             env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] ?: "0"
         } else {
             env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] ?: "1"
@@ -1508,25 +1560,39 @@ class EmbeddedControlPlaneServer(
 
     private fun resolveEffectiveAppRoot(baseDir: File): File {
         if (!baseDir.exists()) return baseDir
+        val directFiles = baseDir.listFiles() ?: emptyArray()
         if (File(baseDir, "package.json").exists() ||
             File(baseDir, "server.js").exists() ||
             File(baseDir, "index.js").exists() ||
             File(baseDir, "index.html").exists() ||
             File(baseDir, "go.mod").exists() ||
-            File(baseDir, ".env").exists() ||
-            File(baseDir, ".env.production").exists() ||
-            baseDir.listFiles()?.any { isLikelyExecutableBinaryCandidate(it) && readElfHeaderInfo(it) != null } == true
+            File(baseDir, "appsettings.json").exists() ||
+            directFiles.any { it.isFile && it.name.endsWith(".runtimeconfig.json", ignoreCase = true) } ||
+            directFiles.any { isLikelyExecutableBinaryCandidate(it) && readElfHeaderInfo(it) != null }
         ) {
             return baseDir
         }
-        val children = baseDir.listFiles()?.filter { !it.name.startsWith(".") && it.name != "__MACOSX" } ?: emptyList()
+        val children = directFiles.filter {
+            !it.name.startsWith(".") && it.name != "__MACOSX" && it.name != "logs"
+        }
         if (children.size == 1 && children[0].isDirectory) {
             return resolveEffectiveAppRoot(children[0])
         }
         val pkg = baseDir.walkTopDown()
             .maxDepth(3)
-            .onEnter { it.name != "node_modules" && !it.name.startsWith(".") && it.name != "__MACOSX" }
-            .firstOrNull { it.isFile && (it.name == "package.json" || it.name == "server.js" || it.name == "index.js") }
+            .onEnter {
+                it.name != "node_modules" && !it.name.startsWith(".") &&
+                    it.name != "__MACOSX" && it.name != "wwwroot"
+            }
+            .firstOrNull {
+                it.isFile && (
+                    it.name == "package.json" ||
+                        it.name == "server.js" ||
+                        it.name == "index.js" ||
+                        it.name.endsWith(".runtimeconfig.json", ignoreCase = true) ||
+                        (isLikelyExecutableBinaryCandidate(it) && readElfHeaderInfo(it) != null)
+                    )
+            }
         if (pkg?.parentFile != null) {
             return pkg.parentFile!!
         }
@@ -3602,8 +3668,9 @@ class EmbeddedControlPlaneServer(
             val decoded = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
             val appName = runCatching { SecurityUtils.requireValidAppName(decoded) }.getOrNull()
                 ?: return replyJson(400, JSONObject().put("error", "Nombre de aplicación inválido.").toString())
-            stopDedicatedAppServer(appName)
-            SecurityUtils.safeResolveWithin(deployedAppsBaseDir, appName)?.deleteRecursively()
+            val appInfoToStop = loadSavedProjects().optJSONObject(appName)
+            stopDedicatedAppServer(appName, appInfoToStop?.optInt("activePort"))
+            SecurityUtils.safeResolveWithin(deployedAppsBaseDir, appName)?.let { deleteDirectorySafely(it) }
             appLogLines.remove(appName)
             appNodeLogs.remove(appName)
             appRestartCounts.remove(appName)
@@ -4229,6 +4296,57 @@ class EmbeddedControlPlaneServer(
         }
     }
 
+    private fun deleteDirectorySafely(target: File): Boolean {
+        if (!target.exists() && !Files.isSymbolicLink(target.toPath())) return true
+        if (Files.isSymbolicLink(target.toPath()) || !target.isDirectory) {
+            return runCatching { Files.deleteIfExists(target.toPath()) }.getOrDefault(false)
+        }
+        target.listFiles()?.forEach { child ->
+            deleteDirectorySafely(child)
+        }
+        return runCatching { Files.deleteIfExists(target.toPath()) }.getOrDefault(false)
+    }
+
+    private fun mergeJsonPreservingExisting(newDefaults: JSONObject, existingUser: JSONObject): JSONObject {
+        val merged = JSONObject(newDefaults.toString())
+        val keys = existingUser.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val userVal = existingUser.opt(k)
+            val defVal = merged.opt(k)
+            if (userVal is JSONObject && defVal is JSONObject) {
+                merged.put(k, mergeJsonPreservingExisting(defVal, userVal))
+            } else {
+                merged.put(k, userVal)
+            }
+        }
+        return merged
+    }
+
+    private fun copyOrMergeJsonConfigPreservingUser(oldCfg: File, dstCfg: File) {
+        if (dstCfg.exists() && dstCfg.isFile && oldCfg.name.endsWith(".json", ignoreCase = true)) {
+            val mergedText = runCatching {
+                val oldObj = JSONObject(stripJsonCommentsAndTrailingCommas(oldCfg.readText(Charsets.UTF_8)))
+                val newObj = JSONObject(stripJsonCommentsAndTrailingCommas(dstCfg.readText(Charsets.UTF_8)))
+                mergeJsonPreservingExisting(newObj, oldObj).toString(2).replace("\\/", "/") + "\n"
+            }.getOrNull()
+            if (mergedText != null) {
+                dstCfg.parentFile?.mkdirs()
+                dstCfg.writeText(mergedText, Charsets.UTF_8)
+                return
+            }
+        }
+        copyDirOrFilePreserving(oldCfg, dstCfg)
+    }
+
+    private fun resolveEntryWorkingDir(containerDir: File, effectiveRoot: File, appName: String): File {
+        return findNodeEntryScript(effectiveRoot)?.parentFile
+            ?: findDotnetEntryAssembly(containerDir)?.second
+            ?: findDotnetEntryAssembly(effectiveRoot)?.second
+            ?: findGoBinaryEntry(effectiveRoot, appName)?.parentFile
+            ?: effectiveRoot
+    }
+
     private fun preserveAppStateOnUpdate(
         oldTargetDir: File,
         stagingDir: File,
@@ -4238,43 +4356,79 @@ class EmbeddedControlPlaneServer(
         if (!oldTargetDir.exists()) return
         val oldRoot = resolveEffectiveAppRoot(oldTargetDir)
         val newRoot = resolveEffectiveAppRoot(stagingDir)
+        val oldEntryDir = resolveEntryWorkingDir(oldTargetDir, oldRoot, appName)
+        val newEntryDir = resolveEntryWorkingDir(stagingDir, newRoot, appName)
+        val oldSearchRoots = listOf(oldEntryDir, oldRoot, oldTargetDir).distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
+        val newDestRoots = listOf(newEntryDir, newRoot).distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }
 
         // 1. Preservar y hacer merge de archivos .env (los secretos existentes del usuario tienen prioridad)
         for (envName in listOf(".env", ".env.production", ".env.local")) {
-            val oldEnvInRoot = File(oldRoot, envName)
-            val oldEnvInBase = File(oldTargetDir, envName)
-            val chosenOldEnv = when {
-                oldEnvInRoot.exists() && oldEnvInRoot.isFile -> oldEnvInRoot
-                oldEnvInBase.exists() && oldEnvInBase.isFile -> oldEnvInBase
-                else -> null
-            } ?: continue
+            val chosenOldEnv = oldSearchRoots
+                .map { File(it, envName) }
+                .firstOrNull { it.exists() && it.isFile && !Files.isSymbolicLink(it.toPath()) }
+                ?: continue
 
-            val newEnvFile = File(newRoot, envName)
+            val baseNewEnv = newDestRoots
+                .map { File(it, envName) }
+                .firstOrNull { it.exists() && it.isFile }
+
             val merged = LinkedHashMap<String, String>()
-            if (newEnvFile.exists() && newEnvFile.isFile) {
-                merged.putAll(readSimpleEnvMap(newEnvFile))
+            if (baseNewEnv != null) {
+                merged.putAll(readSimpleEnvMap(baseNewEnv))
             }
             merged.putAll(readSimpleEnvMap(chosenOldEnv))
-            if (merged.isNotEmpty()) {
-                val content = merged.entries.joinToString("\n") { "${it.key}=${it.value}" } + "\n"
-                newEnvFile.parentFile?.mkdirs()
-                newEnvFile.writeText(content, Charsets.UTF_8)
-            } else {
-                copyDirOrFilePreserving(chosenOldEnv, newEnvFile)
+
+            for (destDir in newDestRoots) {
+                val targetEnv = File(destDir, envName)
+                if (merged.isNotEmpty()) {
+                    val content = merged.entries.joinToString("\n") { "${it.key}=${it.value}" } + "\n"
+                    targetEnv.parentFile?.mkdirs()
+                    targetEnv.writeText(content, Charsets.UTF_8)
+                } else {
+                    copyDirOrFilePreserving(chosenOldEnv, targetEnv)
+                }
             }
         }
 
-        // 2. Preservar appsettings.json / appsettings.Production.json (.NET)
-        for (cfgName in listOf("appsettings.json", "appsettings.Production.json")) {
-            val oldCfg = File(oldRoot, cfgName).takeIf { it.exists() && it.isFile }
-                ?: File(oldTargetDir, cfgName).takeIf { it.exists() && it.isFile }
-            if (oldCfg != null) {
-                copyDirOrFilePreserving(oldCfg, File(newRoot, cfgName))
+        // 2. Preservar appsettings*.json (.NET) y archivos de configuración comunes (config.json/yaml/toml)
+        val configFileNames = linkedSetOf(
+            "appsettings.json",
+            "appsettings.Production.json",
+            "config.json",
+            "config.yaml",
+            "config.yml",
+            "config.toml"
+        )
+        for (searchDir in oldSearchRoots) {
+            searchDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("appsettings.", ignoreCase = true) && f.name.endsWith(".json", ignoreCase = true)) {
+                    configFileNames.add(f.name)
+                }
+            }
+        }
+        for (cfgName in configFileNames) {
+            val oldCfg = oldSearchRoots
+                .map { File(it, cfgName) }
+                .firstOrNull { it.exists() && it.isFile && !Files.isSymbolicLink(it.toPath()) }
+                ?: continue
+            copyOrMergeJsonConfigPreservingUser(oldCfg, File(newEntryDir, cfgName))
+            if (newRoot.canonicalPath != newEntryDir.canonicalPath && File(newRoot, cfgName).exists()) {
+                copyOrMergeJsonConfigPreservingUser(oldCfg, File(newRoot, cfgName))
             }
         }
 
-        // 3. Preservar carpetas persistentes estándar + personalizadas (data, storage, uploads, public/uploads, etc.)
-        val dirTargets = linkedSetOf("data", "storage", "uploads", "public/uploads", "logs")
+        // 3. Preservar carpetas persistentes estándar + personalizadas (data, storage, uploads, media, etc.)
+        val dirTargets = linkedSetOf(
+            "data",
+            "storage",
+            "uploads",
+            "public/uploads",
+            "wwwroot/uploads",
+            "media",
+            "cache",
+            "logs",
+            "config"
+        )
         for (rawCustom in customPreservePaths) {
             val clean = rawCustom.replace('\\', '/').trim().trimStart('/').trimEnd('/')
             if (clean.isNotEmpty() && !clean.contains("..") && !clean.contains("*")) {
@@ -4283,37 +4437,49 @@ class EmbeddedControlPlaneServer(
         }
 
         for (rel in dirTargets) {
-            val src = SecurityUtils.safeResolveWithin(oldRoot, rel)
-                ?.takeIf { it.exists() }
-                ?: SecurityUtils.safeResolveWithin(oldTargetDir, rel)?.takeIf { it.exists() }
-            if (src != null) {
-                val dst = SecurityUtils.safeResolveWithin(newRoot, rel) ?: continue
+            var copied = false
+            for (srcBase in oldSearchRoots) {
+                val src = SecurityUtils.safeResolveWithin(srcBase, rel)?.takeIf { it.exists() } ?: continue
+                val dstBase = if (srcBase.canonicalPath == oldEntryDir.canonicalPath) newEntryDir else newRoot
+                val dst = SecurityUtils.safeResolveWithin(dstBase, rel) ?: continue
                 copyDirOrFilePreserving(src, dst)
+                copied = true
+                break
+            }
+            if (!copied) {
+                val fallbackSrc = SecurityUtils.safeResolveWithin(oldTargetDir, rel)?.takeIf { it.exists() }
+                val fallbackDst = SecurityUtils.safeResolveWithin(newEntryDir, rel)
+                if (fallbackSrc != null && fallbackDst != null) {
+                    copyDirOrFilePreserving(fallbackSrc, fallbackDst)
+                }
             }
         }
 
         // 4. Preservar bases de datos SQLite (*.db, *.sqlite, *.sqlite3, *.db-wal, *.db-shm)
-        runCatching {
-            oldRoot.walkTopDown()
-                .maxDepth(4)
-                .onEnter { dir ->
-                    !Files.isSymbolicLink(dir.toPath()) &&
-                        dir.name != "node_modules" && dir.name != ".git" && dir.name != "__MACOSX"
-                }
-                .filter { f ->
-                    !Files.isSymbolicLink(f.toPath()) && f.isFile &&
-                        DEFAULT_PERSIST_EXTENSIONS.any { ext -> f.name.lowercase().endsWith(ext) }
-                }
-                .forEach { dbFile ->
-                    val rel = dbFile.relativeTo(oldRoot).path.replace('\\', '/')
-                    val dst = SecurityUtils.safeResolveWithin(newRoot, rel)
-                    if (dst != null) {
-                        copyDirOrFilePreserving(dbFile, dst)
+        for (scanBase in listOf(oldEntryDir, oldRoot, oldTargetDir).distinctBy { runCatching { it.canonicalPath }.getOrDefault(it.absolutePath) }) {
+            val targetBase = if (scanBase.canonicalPath == oldEntryDir.canonicalPath) newEntryDir else newRoot
+            runCatching {
+                scanBase.walkTopDown()
+                    .maxDepth(5)
+                    .onEnter { dir ->
+                        !Files.isSymbolicLink(dir.toPath()) &&
+                            dir.name != "node_modules" && dir.name != ".git" && dir.name != "__MACOSX"
                     }
-                }
+                    .filter { f ->
+                        !Files.isSymbolicLink(f.toPath()) && f.isFile &&
+                            DEFAULT_PERSIST_EXTENSIONS.any { ext -> f.name.lowercase().endsWith(ext) }
+                    }
+                    .forEach { dbFile ->
+                        val rel = dbFile.relativeTo(scanBase).path.replace('\\', '/')
+                        val dst = SecurityUtils.safeResolveWithin(targetBase, rel)
+                        if (dst != null && !dst.exists()) {
+                            copyDirOrFilePreserving(dbFile, dst)
+                        }
+                    }
+            }
         }
 
-        appendAppLog(appName, "[CPS-Deploy] 🛡️ Estado persistente (.env, data/, uploads/, SQLite) preservado en staging.")
+        appendAppLog(appName, "[CPS-Deploy] 🛡️ Estado persistente (.env, appsettings/config, data/, uploads/, media/, SQLite) preservado en staging.")
     }
 
     private fun downloadGithubArchiveZip(repoUrl: String, branch: String, destFile: File): Boolean {
@@ -4353,11 +4519,11 @@ class EmbeddedControlPlaneServer(
     }
 
     private fun moveDirectoryReplacing(src: File, dst: File): Boolean {
-        if (dst.exists()) dst.deleteRecursively()
+        if (dst.exists() || Files.isSymbolicLink(dst.toPath())) deleteDirectorySafely(dst)
         if (src.renameTo(dst)) return true
         return runCatching {
             copyDirOrFilePreserving(src, dst)
-            src.deleteRecursively()
+            deleteDirectorySafely(src)
             true
         }.getOrDefault(false)
     }
@@ -4374,6 +4540,7 @@ class EmbeddedControlPlaneServer(
         gitRepoUrl: String,
         gitBranch: String
     ): Pair<Int, JSONObject> {
+        synchronized(deployLocks.getOrPut(appName) { Any() }) {
         val projectsObj = loadSavedProjects()
         val existing = projectsObj.optJSONObject(appName)
         val previousConfigSnapshot = existing?.let { JSONObject(it.toString()) }
@@ -4429,7 +4596,7 @@ class EmbeddedControlPlaneServer(
                 filesExtracted = try {
                     extractZipFromMultipartFile(uploadedMultipartFile, stagingDir)
                 } catch (sec: SecurityException) {
-                    stagingDir.deleteRecursively()
+                    deleteDirectorySafely(stagingDir)
                     val msg = sec.message ?: "Paquete .ZIP rechazado por validación de seguridad."
                     return 400 to JSONObject()
                         .put("status", "rejected")
@@ -4437,7 +4604,7 @@ class EmbeddedControlPlaneServer(
                         .put("error", msg)
                         .put("logs", "[CPS-Security] ❌ $msg")
                 } catch (e: Exception) {
-                    stagingDir.deleteRecursively()
+                    deleteDirectorySafely(stagingDir)
                     val msg = "Error descomprimiendo paquete .ZIP: ${e.message}"
                     return 400 to JSONObject()
                         .put("status", "error")
@@ -4447,7 +4614,7 @@ class EmbeddedControlPlaneServer(
                 }
 
                 if (filesExtracted == 0) {
-                    stagingDir.deleteRecursively()
+                    deleteDirectorySafely(stagingDir)
                     val msg = "El archivo .ZIP no contiene archivos válidos o está dañado. La app actual sigue intacta."
                     return 400 to JSONObject()
                         .put("status", "error")
@@ -4459,7 +4626,7 @@ class EmbeddedControlPlaneServer(
 
             if (!stagingDir.exists() || (stagingDir.listFiles()?.size ?: 0) == 0) {
                 if (existing != null) {
-                    stagingDir.deleteRecursively()
+                    deleteDirectorySafely(stagingDir)
                     return 400 to JSONObject()
                         .put("status", "error")
                         .put("rolledBack", true)
@@ -4492,11 +4659,24 @@ class EmbeddedControlPlaneServer(
             // Validar entrypoint en staging ANTES de detener la app en producción si ya existía una versión previa
             val stagedEffectiveRoot = resolveEffectiveAppRoot(stagingDir)
             val stagedIsNode = findNodeEntryScript(stagedEffectiveRoot) != null
-            val stagedIsDotnet = !stagedIsNode && findDotnetEntryAssembly(stagedEffectiveRoot) != null
+            val stagedIsDotnet = !stagedIsNode && (findDotnetEntryAssembly(stagingDir) != null || findDotnetEntryAssembly(stagedEffectiveRoot) != null)
             val stagedIsGo = !stagedIsNode && !stagedIsDotnet && findGoBinaryEntry(stagedEffectiveRoot, appName) != null
             val stagedIsBackendRuntime = stagedIsNode || stagedIsDotnet || stagedIsGo
 
-            if (appRole == "backend" && !stagedIsBackendRuntime && existing != null) {
+            val prevRole = existing?.optString("appRole", "") ?: ""
+            val effectiveAppRole = if (
+                deployMode == "update" &&
+                existing != null &&
+                appRole == "frontend" &&
+                prevRole in setOf("backend", "fullstack") &&
+                stagedIsBackendRuntime
+            ) {
+                prevRole
+            } else {
+                appRole
+            }
+
+            if (effectiveAppRole == "backend" && !stagedIsBackendRuntime && existing != null) {
                 val foundFiles = stagedEffectiveRoot.listFiles()?.take(15)?.joinToString(", ") { it.name } ?: "(vacío)"
                 val extraHint = when {
                     hasUnpublishedDotnetSource(stagedEffectiveRoot) ->
@@ -4506,7 +4686,7 @@ class EmbeddedControlPlaneServer(
                     else ->
                         "No se encontró entrypoint válido (server.js/index.js/package.json, *.runtimeconfig.json+*.dll o binario ELF linux/arm64)."
                 }
-                stagingDir.deleteRecursively()
+                deleteDirectorySafely(stagingDir)
                 val errMsg = "El nuevo paquete para '$appName' no contiene un entrypoint ejecutable válido (Node/Go/.NET). Rollback preventivo: versión anterior intacta."
                 val detailLog = "[CPS-Rollback] 🛡️ $errMsg\n[CPS-Diagnóstico] $extraHint\n[CPS-Archivos en raíz] $foundFiles"
                 appendAppLog(appName, detailLog)
@@ -4517,15 +4697,11 @@ class EmbeddedControlPlaneServer(
                     .put("logs", detailLog)
             }
 
-            // Detener ordenadamente el servicio anterior sin perder su configuración
+            // Detener ordenadamente el servicio anterior esperando liberación real de puertos sin tocar symlinks compartidos
             if (appTargetDir.exists()) {
-                stopDedicatedAppServer(appName)
-                repeat(10) {
-                    if (!isLocalPortOpen(candidatePort + 10000, 60)) return@repeat
-                    Thread.sleep(100)
-                }
+                stopDedicatedAppServer(appName, waitPortReleasePort = candidatePort)
                 if (!moveDirectoryReplacing(appTargetDir, backupDir)) {
-                    stagingDir.deleteRecursively()
+                    deleteDirectorySafely(stagingDir)
                     startDedicatedAppServer(appName, candidatePort)
                     return 500 to JSONObject().put("error", "No se pudo respaldar la versión anterior en disco.")
                 }
@@ -4549,14 +4725,14 @@ class EmbeddedControlPlaneServer(
 
             val lanIp = getDeviceLanIp()
             val cleanRoute = extractPrimaryRoutePrefix(routePath, "/")
-            val primaryUrl = if (appRole == "frontend" || appRole == "fullstack") {
+            val primaryUrl = if (effectiveAppRole == "frontend" || effectiveAppRole == "fullstack") {
                 "http://$lanIp:$GATEWAY_PORT$cleanRoute"
             } else {
                 "http://$lanIp:$candidatePort"
             }
 
             val slotInfo = JSONObject()
-                .put("appRole", appRole)
+                .put("appRole", effectiveAppRole)
                 .put("routePath", routePath)
                 .put("activeColor", nextColor)
                 .put("activePort", candidatePort)
@@ -4565,7 +4741,7 @@ class EmbeddedControlPlaneServer(
                 .put("directPortUrl", "http://$lanIp:$candidatePort")
                 .put("gatewayUrl", "http://$lanIp:$GATEWAY_PORT$cleanRoute")
                 .put("pid", 4200 + (projectsObj.length() * 17))
-                .put("memoryMb", if (appRole == "frontend") 38 else 54)
+                .put("memoryMb", if (effectiveAppRole == "frontend") 38 else 54)
                 .put("preservePaths", combinedPreserveRaw)
 
             for (resKey in listOf("maxRamMb", "cpuCoresLimit", "cpuPriorityNice", "workerThreads", "maxDiskMb")) {
@@ -4576,13 +4752,15 @@ class EmbeddedControlPlaneServer(
             if (existing?.has("analyticsEnabled") == true) {
                 slotInfo.put("analyticsEnabled", existing.optBoolean("analyticsEnabled"))
             } else {
-                slotInfo.put("analyticsEnabled", appRole == "frontend" || appRole == "fullstack")
+                slotInfo.put("analyticsEnabled", effectiveAppRole == "frontend" || effectiveAppRole == "fullstack")
             }
 
+            val prevSavedDb = existing?.optString("dbName")?.takeIf { it.isNotBlank() }
             val effectiveAppDb = when {
                 dbName.isNotEmpty() -> dbName
+                deployMode == "update" && !prevSavedDb.isNullOrBlank() -> prevSavedDb
                 !envDetectedDb.isNullOrBlank() -> envDetectedDb
-                else -> existing?.optString("dbName") ?: ""
+                else -> prevSavedDb ?: ""
             }
             if (effectiveAppDb.isNotEmpty()) {
                 slotInfo.put("dbName", effectiveAppDb)
@@ -4612,22 +4790,24 @@ class EmbeddedControlPlaneServer(
                 val internalPort = candidatePort + 10000
                 var healthy = false
                 var failedEarly = false
-                repeat(35) {
+                val maxSteps = if (stagedIsDotnet) 100 else 64 // 25s para JIT .NET 10 ARM64, 16s para Node/Go
+                for (step in 0 until maxSteps) {
                     if (isLocalPortOpen(internalPort, 150)) {
                         healthy = true
-                        return@repeat
+                        failedEarly = false
+                        break
                     }
                     val wd = appWatchdogState[appName] ?: ""
                     if (wd in setOf("error_start", "crash_loop", "incompatible_arch", "missing_publish", "no_runtime")) {
                         failedEarly = true
-                        return@repeat
+                        break
                     }
                     val proc = appProcesses[appName]
-                    if (it > 8 && proc != null && !proc.isAlive && !isLocalPortOpen(internalPort, 80)) {
+                    if (!isWatchdogEnabled() && step > 12 && proc != null && !proc.isAlive && !isLocalPortOpen(internalPort, 80)) {
                         failedEarly = true
-                        return@repeat
+                        break
                     }
-                    Thread.sleep(200)
+                    Thread.sleep(250)
                 }
 
                 if (!healthy || failedEarly) {
@@ -4649,8 +4829,8 @@ class EmbeddedControlPlaneServer(
                     } ?: "El proceso no abrió el puerto interno :$internalPort dentro del tiempo límite."
 
                     appendAppLog(appName, "[CPS-Rollback] ❌ La nueva versión falló al iniciar. Ejecutando rollback automático...")
-                    stopDedicatedAppServer(appName)
-                    appTargetDir.deleteRecursively()
+                    stopDedicatedAppServer(appName, waitPortReleasePort = candidatePort)
+                    deleteDirectorySafely(appTargetDir)
                     moveDirectoryReplacing(backupDir, appTargetDir)
 
                     if (previousConfigSnapshot != null) {
@@ -4672,7 +4852,7 @@ class EmbeddedControlPlaneServer(
                 }
             }
 
-            runCatching { backupDir.deleteRecursively() }
+            runCatching { deleteDirectorySafely(backupDir) }
 
             val deployPayload = JSONObject(slotInfo.toString())
                 .put("appName", appName)
@@ -4691,7 +4871,8 @@ class EmbeddedControlPlaneServer(
                 )
                 .put("deployment", deployPayload)
         } finally {
-            runCatching { if (stagingDir.exists()) stagingDir.deleteRecursively() }
+            runCatching { if (stagingDir.exists()) deleteDirectorySafely(stagingDir) }
+        }
         }
     }
 

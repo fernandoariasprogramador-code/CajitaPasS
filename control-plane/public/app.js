@@ -17,6 +17,7 @@ const TOKEN_STORAGE_KEY = 'cps_auth_jwt_token';
 
 let isBusyDeploying = false;
 let heartbeatTimer = null;
+let cachedActiveSlots = {};
 
 // Vistas Principales
 const viewLogin = document.getElementById('viewLogin');
@@ -298,6 +299,31 @@ const gitRouteCtrl = createRouteSelectorController({
   roleSelectEl: gitAppRole,
   defaultRoute: '/api/*'
 });
+
+function syncDeployFormFromExistingSlot(rawName, roleEl, routeCtrl, dbEl, preserveEl) {
+  const slug = formatSlug(rawName || '');
+  const slot = slug ? cachedActiveSlots[slug] : null;
+  if (!slot) return;
+  if (roleEl && slot.appRole) roleEl.value = slot.appRole;
+  if (routeCtrl && slot.routePath) routeCtrl.setValue(slot.routePath);
+  if (dbEl && !dbEl.value.trim() && (slot.dbName || slot.database)) {
+    dbEl.value = slot.dbName || slot.database;
+  }
+  if (preserveEl && !preserveEl.value.trim() && slot.preservePaths) {
+    preserveEl.value = slot.preservePaths;
+  }
+}
+
+if (zipAppName) {
+  zipAppName.addEventListener('change', () =>
+    syncDeployFormFromExistingSlot(zipAppName.value, zipAppRole, zipRouteCtrl, zipDbName, zipPreservePaths)
+  );
+}
+if (gitAppName) {
+  gitAppName.addEventListener('change', () =>
+    syncDeployFormFromExistingSlot(gitAppName.value, gitAppRole, gitRouteCtrl, gitDbName, gitPreservePaths)
+  );
+}
 
 const appsListContainer = document.getElementById('appsListContainer');
 const btnReloadProjects = document.getElementById('btnReloadProjects');
@@ -921,12 +947,9 @@ async function runProtectedUpdate({
   modalUpdating.classList.remove('hidden');
 
   try {
-    // Pequeña pausa mínima para que la animación de carga sea visible y clara
+    // Pequeña pausa mínima para que la animación de carga sea visible y clara (sin reintentar POST de despliegue para evitar doble swap concurrente)
     const [res] = await Promise.all([
-      fetchPromiseFn().catch(async () => {
-        await new Promise((r) => setTimeout(r, 500));
-        return fetchPromiseFn();
-      }),
+      fetchPromiseFn(),
       new Promise((resolve) => setTimeout(resolve, 900))
     ]);
 
@@ -1126,6 +1149,7 @@ async function loadProjects() {
     }
 
     const activeSlots = data.activeSlots || {};
+    cachedActiveSlots = activeSlots;
     const lanHost = data.lanIp || window.location.hostname || '127.0.0.1';
     const defaultMaxRam = data.defaultMaxRamMb || 256;
 
@@ -1358,9 +1382,11 @@ async function loadProjects() {
     appsListContainer.querySelectorAll('.btn-select-app').forEach((btn) => {
       btn.addEventListener('click', () => {
         const appName = btn.dataset.app;
+        const slot = cachedActiveSlots[appName] || {};
         const role = btn.dataset.role;
         const route = btn.dataset.route;
         const db = btn.dataset.db || '';
+        const preserve = slot.preservePaths || '';
         zipAppName.value = appName;
         gitAppName.value = appName;
         if (zipAppRole) zipAppRole.value = role;
@@ -1369,6 +1395,8 @@ async function loadProjects() {
         gitRouteCtrl.setValue(route);
         if (zipDbName) zipDbName.value = db;
         if (gitDbName) gitDbName.value = db;
+        if (zipPreservePaths) zipPreservePaths.value = preserve;
+        if (gitPreservePaths) gitPreservePaths.value = preserve;
         if (zipDeployMode) zipDeployMode.value = 'update';
         if (gitDeployMode) gitDeployMode.value = 'update';
         window.scrollTo({ top: 0, behavior: 'smooth' });

@@ -23,7 +23,7 @@ mkdir -p "$JNI_DIR" "$ASSETS_DIR"
 mkdir -p "$ARM64_ROOT/etc/apk"
 cp /etc/apk/repositories "$ARM64_ROOT/etc/apk/"
 cp -r /etc/apk/keys "$ARM64_ROOT/etc/apk/"
-apk --arch aarch64 --root "$ARM64_ROOT" --initdb --no-scripts --allow-untrusted add musl mariadb mariadb-client nodejs
+apk --arch aarch64 --root "$ARM64_ROOT" --initdb --no-scripts --allow-untrusted add musl mariadb mariadb-client nodejs icu-libs icu-data-full
 
 # 2. Copiar linker musl y ejecutables ARM64 (MariaDB + Node.js) con nombres válidos para Android APK (lib*.so)
 cp -L "$ARM64_ROOT/lib/ld-musl-aarch64.so.1" "$JNI_DIR/libalpine_musl.so"
@@ -82,6 +82,13 @@ cp -r /usr/share/mariadb/english "$STAGE_DIR/share/"
 if [ -d /usr/share/mariadb/spanish ]; then
   cp -r /usr/share/mariadb/spanish "$STAGE_DIR/share/"
 fi
+
+# 5.5 Copiar datos completos de ICU (*.dat) de icu-data-full para soporte Intl/es-AR en Node.js y .NET
+mkdir -p "$STAGE_DIR/icu_data"
+if [ -d "$ARM64_ROOT/usr/share/icu" ]; then
+  find "$ARM64_ROOT/usr/share/icu" \( -type f -o -type l \) -name "*.dat" -exec cp -L {} "$STAGE_DIR/icu_data/" \;
+fi
+ls -lh "$STAGE_DIR/icu_data/" || true
 
 # 6. Inicializar datadir oficial de MariaDB Alpine
 mariadb-install-db \
@@ -188,9 +195,9 @@ SQL_EOF
 wait "$MDB_PID" || true
 rm -rf "$STAGE_DIR/tmp"/* "$STAGE_DIR/data/"*.pid "$STAGE_DIR/data/"*.err
 
-# 8. Empaquetar datadir, share, node_global y libs_map.txt en mariadb_alpine_bundle.zip
+# 8. Empaquetar datadir, share, node_global, icu_data y libs_map.txt en mariadb_alpine_bundle.zip
 cd "$STAGE_DIR"
-zip -r -9 "$ASSETS_DIR/mariadb_alpine_bundle.zip" data share node_global libs_map.txt
+zip -r -9 "$ASSETS_DIR/mariadb_alpine_bundle.zip" data share node_global icu_data libs_map.txt
 
 ls -lh "$JNI_DIR/"
 ls -lh "$ASSETS_DIR/mariadb_alpine_bundle.zip"

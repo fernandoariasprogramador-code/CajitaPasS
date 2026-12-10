@@ -45,9 +45,9 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         const val DEFAULT_DB_NAME = "cajitapaas"
         const val ANALYTICS_DB_NAME = "_cps_analytics"
         private const val BUNDLE_ASSET_NAME = "mariadb_alpine_bundle.zip"
-        private const val BUNDLE_VERSION_MARKER = ".alpine_mariadb_v6_ready"
+        private const val BUNDLE_VERSION_MARKER = ".alpine_mariadb_v7_icu_ready"
         private const val DOTNET_BUNDLE_ASSET_NAME = "dotnet_alpine_bundle.zip"
-        private const val DOTNET_VERSION_MARKER = ".alpine_dotnet10_v3_icu_ready"
+        private const val DOTNET_VERSION_MARKER = ".alpine_dotnet10_v2_ready"
     }
 
     private val prefs by lazy {
@@ -72,6 +72,10 @@ class EmbeddedDatabaseEngine(private val context: Context) {
 
     private val libSymlinkDir by lazy {
         File(mariadbRootDir, "lib").apply { mkdirs() }
+    }
+
+    private val icuDataDir by lazy {
+        File(mariadbRootDir, "icu_data")
     }
 
     private val tmpDir by lazy {
@@ -212,10 +216,8 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         val marker = File(dotnetRootDir, DOTNET_VERSION_MARKER)
         val sharedDir = File(dotnetRootDir, "shared/Microsoft.AspNetCore.App")
         val mapFile = File(dotnetRootDir, "dotnet_so_map.txt")
-        val icuDataDir = File(dotnetRootDir, "icu_data")
-        val hasIcuDat = icuDataDir.isDirectory && (icuDataDir.listFiles()?.any { it.name.endsWith(".dat") } == true)
 
-        if (!marker.exists() || !sharedDir.exists() || !mapFile.exists() || !hasIcuDat) {
+        if (!marker.exists() || !sharedDir.exists() || !mapFile.exists()) {
             Log.i(TAG, "Extrayendo entorno .NET 8 + ASP.NET Core 8 ARM64...")
             if (dotnetRootDir.exists()) dotnetRootDir.deleteRecursively()
             dotnetRootDir.mkdirs()
@@ -336,8 +338,9 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         val nodeGlobalDir = File(mariadbRootDir, "node_global/node_modules")
         val expressCheck = File(nodeGlobalDir, "express")
         val mariadbCheck = File(nodeGlobalDir, "mariadb")
+        val icuCheck = icuDataDir.isDirectory && (icuDataDir.listFiles()?.any { it.name.endsWith(".dat") } == true)
 
-        if (marker.exists() && mysqlSystemDir.exists() && errmsgFile.exists() && expressCheck.exists() && mariadbCheck.exists()) {
+        if (marker.exists() && mysqlSystemDir.exists() && errmsgFile.exists() && expressCheck.exists() && mariadbCheck.exists() && icuCheck) {
             tmpDir.mkdirs()
             ensureLibrarySymlinks()
             writeMyCnfConfiguration()
@@ -352,11 +355,13 @@ class EmbeddedDatabaseEngine(private val context: Context) {
         if (!preserveExistingData && dataDir.exists()) dataDir.deleteRecursively()
         if (shareDir.exists()) shareDir.deleteRecursively()
         if (tmpDir.exists()) tmpDir.deleteRecursively()
+        if (icuDataDir.exists()) icuDataDir.deleteRecursively()
         File(mariadbRootDir, "node_global").let { if (it.exists()) it.deleteRecursively() }
 
         dataDir.mkdirs()
         shareDir.mkdirs()
         tmpDir.mkdirs()
+        icuDataDir.mkdirs()
 
         // Descomprimir bundle desde assets usando ZipFile temporal (nativo C++, sin truncamiento y ultra rápido)
         val tempZip = File(context.cacheDir, "mariadb_bundle_${System.currentTimeMillis()}.zip")
@@ -398,8 +403,14 @@ class EmbeddedDatabaseEngine(private val context: Context) {
 
         ensureLibrarySymlinks()
         writeMyCnfConfiguration()
-        marker.writeText("alpine-mariadb-arm64-v6-ready")
+        marker.writeText("alpine-mariadb-arm64-v7-icu-ready")
         Log.i(TAG, "Entorno MariaDB Alpine + Node.js extraído con éxito en ${mariadbRootDir.absolutePath}")
+    }
+
+    fun getIcuDataPath(): String? {
+        ensureBundleExtracted()
+        val hasDat = icuDataDir.isDirectory && (icuDataDir.listFiles()?.any { it.name.endsWith(".dat") } == true)
+        return if (hasDat) icuDataDir.absolutePath else null
     }
 
     /**
